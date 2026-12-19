@@ -1,0 +1,6 @@
+{
+  "name": "Kush AI",
+  "description": "Offline on-device GGUF AI runner and Ollama-style local model studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
