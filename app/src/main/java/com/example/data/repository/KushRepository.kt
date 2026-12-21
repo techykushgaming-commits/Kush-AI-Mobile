@@ -5,8 +5,8 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.example.data.download.CuratedGgufModel
-import com.example.data.download.DownloadState
 import com.example.data.download.ModelDownloadManager
+import com.example.data.engine.BenchmarkResult
 import com.example.data.engine.EngineLoadState
 import com.example.data.engine.GenerationChunk
 import com.example.data.engine.GgufInspector
@@ -15,6 +15,7 @@ import com.example.data.local.ChatDao
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ChatSessionEntity
 import com.example.data.local.ChatTemplateType
+import com.example.data.local.DownloadQueueEntity
 import com.example.data.local.KushDatabase
 import com.example.data.local.LocalModelEntity
 import com.example.data.local.MessageRole
@@ -42,20 +43,30 @@ class KushRepository(
     private val chatDao: ChatDao = database.chatDao()
     private val prefsRepo = UserPreferencesRepository(context)
     private val localEngine = LocalLlamaEngine(context.contentResolver)
-    private val downloadManager = ModelDownloadManager(context)
+    private val downloadManager = ModelDownloadManager(context, database.downloadQueueDao())
     private val ollamaClient = OllamaApiClient()
 
     val models: Flow<List<LocalModelEntity>> = modelDao.observeAllModels()
     val sessions: Flow<List<ChatSessionEntity>> = chatDao.observeSessions()
     val preferences: Flow<UserPreferences> = prefsRepo.preferences
     val engineLoadState: StateFlow<EngineLoadState> = localEngine.loadState
-    val downloadState: Flow<DownloadState> = downloadManager.downloadState
+    val downloadQueue: Flow<List<DownloadQueueEntity>> = downloadManager.downloadQueue
+    val downloadSpeeds: StateFlow<Map<String, Long>> = downloadManager.speedById
 
     fun observeMessages(sessionId: String): Flow<List<ChatMessageEntity>> =
         chatDao.observeMessagesForSession(sessionId)
 
+    fun observeAllMessages(sessionId: String): Flow<List<ChatMessageEntity>> =
+        chatDao.observeAllMessagesForSession(sessionId)
+
     suspend fun getMessages(sessionId: String): List<ChatMessageEntity> =
         chatDao.getMessagesForSession(sessionId)
+
+    suspend fun getAllMessagesForSession(sessionId: String): List<ChatMessageEntity> =
+        chatDao.getAllMessagesForSession(sessionId)
+
+    suspend fun searchSessions(query: String): List<ChatSessionEntity> =
+        if (query.isBlank()) emptyList() else chatDao.searchSessions(query.trim())
 
     suspend fun importLocalGgufUri(uri: Uri, defaultThreads: Int): Result<LocalModelEntity> =
         withContext(Dispatchers.IO) {
@@ -207,16 +218,21 @@ class KushRepository(
         return target
     }
 
-    fun enqueueCuratedDownload(curated: CuratedGgufModel) {
+    suspend fun enqueueCuratedDownload(curated: CuratedGgufModel): Result<String> =
         downloadManager.enqueueCuratedDownload(curated)
-    }
 
-    fun enqueueCustomUrlDownload(url: String): Result<Unit> {
-        return downloadManager.enqueueCustomUrlDownload(url)
-    }
+    suspend fun enqueueCustomUrlDownload(url: String): Result<String> =
+        downloadManager.enqueueCustomUrlDownload(url)
 
-    fun cancelDownload() = downloadManager.cancelDownload()
-    fun clearDownloadState() = downloadManager.clearDownloadState()
+    suspend fun pauseDownload(id: String) = downloadManager.pauseDownload(id)
+    suspend fun resumeDownload(id: String) = downloadManager.resumeDownload(id)
+    suspend fun pauseAllDownloads() = downloadManager.pauseAll()
+    suspend fun resumeAllDownloads() = downloadManager.resumeAll()
+    suspend fun cancelDownloadItem(id: String) = downloadManager.cancelDownload(id)
+    suspend fun moveDownloadUp(id: String) = downloadManager.moveUp(id)
+    suspend fun moveDownloadDown(id: String) = downloadManager.moveDown(id)
+    suspend fun clearCompletedDownloads() = downloadManager.clearCompleted()
+    suspend fun resumePendingQueueOnLaunch() = downloadManager.resumePendingQueueOnLaunch()
 
     suspend fun deleteModel(model: LocalModelEntity) {
         if (engineLoadState.value is EngineLoadState.Loaded &&
@@ -262,14 +278,38 @@ class KushRepository(
         systemPrompt: String,
         history: List<ChatMessageEntity>,
         pastPromptLimit: Int,
-        imageUris: List<Uri> = emptyList()
+        imageUris: List<Uri> = emptyList(),
+        kvCacheFile: File? = null,
+        threadOverride: Int? = null
     ): Flow<GenerationChunk> = localEngine.generateStream(
         model = model,
         systemPrompt = systemPrompt,
         history = history,
         pastPromptLimit = pastPromptLimit,
-        imageUris = imageUris
+        imageUris = imageUris,
+        kvCacheFile = kvCacheFile,
+        threadOverride = threadOverride
     )
+
+    fun kvCacheFileFor(sessionId: String, modelId: String): File {
+        val dir = File(context.filesDir, "kv_cache").apply { if (!exists()) mkdirs() }
+        val safeKey = "${sessionId}_${modelId}".replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        return File(dir, "$safeKey.bin")
+    }
+
+    fun deleteKvCacheForSession(sessionId: String) {
+        runCatching {
+            val dir = File(context.filesDir, "kv_cache")
+            if (dir.exists()) {
+                dir.listFiles { f -> f.name.startsWith("${sessionId}_") }?.forEach { it.delete() }
+            }
+        }
+    }
+
+    suspend fun countTokens(text: String): Int = localEngine.countTokens(text)
+
+    suspend fun benchmarkModel(model: LocalModelEntity, threadCount: Int): Result<BenchmarkResult> =
+        localEngine.benchmarkModel(model, threadCount)
 
     suspend fun stopLocalGeneration() = localEngine.stopGeneration()
 
@@ -356,6 +396,7 @@ class KushRepository(
     }
 
     suspend fun clearSessionMessages(sessionId: String) {
+        deleteKvCacheForSession(sessionId)
         chatDao.clearMessagesForSession(sessionId)
         chatDao.updateSessionTitle(sessionId, "New Chat", System.currentTimeMillis())
     }
@@ -366,11 +407,45 @@ class KushRepository(
         }
     }
 
-    suspend fun deleteSession(sessionId: String) = chatDao.deleteSessionById(sessionId)
+    suspend fun deleteSession(sessionId: String) {
+        deleteKvCacheForSession(sessionId)
+        chatDao.deleteSessionById(sessionId)
+    }
+
+    suspend fun setSessionPinned(sessionId: String, pinned: Boolean) =
+        chatDao.updateSessionPinned(sessionId, pinned)
+
+    suspend fun setSessionArchived(sessionId: String, archived: Boolean) =
+        chatDao.updateSessionArchived(sessionId, archived)
+
+    suspend fun setBranchGroupId(messageId: String, groupId: String) =
+        chatDao.setBranchGroupId(messageId, groupId)
+
+    suspend fun deactivateBranchGroup(sessionId: String, groupId: String) =
+        chatDao.deactivateBranchGroup(sessionId, groupId)
+
+    suspend fun activateBranchMessage(messageId: String) =
+        chatDao.activateBranchMessage(messageId)
+
+    suspend fun getAllSessionsAndMessages(): Pair<List<ChatSessionEntity>, List<ChatMessageEntity>> =
+        withContext(Dispatchers.IO) {
+            chatDao.getAllSessions() to chatDao.getAllMessages()
+        }
+
+    suspend fun restoreBackup(
+        sessions: List<ChatSessionEntity>,
+        messages: List<ChatMessageEntity>
+    ) = withContext(Dispatchers.IO) {
+        if (sessions.isNotEmpty()) chatDao.upsertSessions(sessions)
+        if (messages.isNotEmpty()) chatDao.upsertMessages(messages)
+    }
 
     suspend fun setDefaultThreads(threads: Int) = prefsRepo.setDefaultThreads(threads)
     suspend fun setThemeMode(mode: ThemeMode) = prefsRepo.setThemeMode(mode)
     suspend fun setMemoryTurnLimit(limit: Int) = prefsRepo.setMemoryTurnLimit(limit)
+    suspend fun setKvCachePersistence(enabled: Boolean) = prefsRepo.setKvCachePersistence(enabled)
+    suspend fun setLowPowerMode(enabled: Boolean) = prefsRepo.setLowPowerMode(enabled)
+    suspend fun setAutoThrottleThermal(enabled: Boolean) = prefsRepo.setAutoThrottleThermal(enabled)
 
     private fun queryUriNameAndSize(uri: Uri): Pair<String, Long> {
         var name = "local-model.gguf"

@@ -60,16 +60,22 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.ui.platform.LocalContext
+import com.example.data.backup.ChatExportHelper
 import com.example.data.engine.EngineLoadState
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.LocalModelEntity
 import com.example.data.local.MessageRole
 import com.example.data.preferences.UserPreferences
+import com.example.data.telemetry.DeviceHardwareInfo
 import com.example.ui.components.ActiveModelSelectorPill
 import com.example.ui.components.ChatMessageBubble
 import com.example.ui.components.EmptyChatState
 import com.example.ui.components.StreamingAssistantBubble
 import com.example.ui.components.VisionImageAttachmentPreview
+import com.example.ui.viewmodel.BranchInfo
+import com.example.ui.viewmodel.ContextUsage
 
 private val slashCommands = listOf(
     "/clear" to "Clear current conversation",
@@ -87,6 +93,9 @@ fun ChatScreen(
     preferences: UserPreferences,
     engineLoadState: EngineLoadState,
     messages: List<ChatMessageEntity>,
+    branchInfoMap: Map<String, BranchInfo>,
+    contextUsage: ContextUsage,
+    hardwareInfo: DeviceHardwareInfo,
     isGenerating: Boolean,
     streamingContent: String,
     liveTokensPerSec: Double,
@@ -102,6 +111,9 @@ fun ChatScreen(
     onSendMessage: (String, Uri?) -> Unit,
     onStopGeneration: () -> Unit,
     onRegenerate: () -> Unit,
+    onContinue: () -> Unit,
+    onSwitchBranch: (groupId: String, targetId: String) -> Unit,
+    onEditMessage: (message: ChatMessageEntity, newContent: String, resend: Boolean) -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -109,6 +121,7 @@ fun ChatScreen(
     var modelMenuExpanded by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
 
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -218,12 +231,20 @@ fun ChatScreen(
                                 message = msg,
                                 isLastAssistant = msg == messages.lastOrNull { it.role == MessageRole.ASSISTANT.name },
                                 isGenerating = isGenerating,
+                                branchInfo = branchInfoMap[msg.id],
+                                onSwitchBranch = onSwitchBranch,
                                 onCopy = {
                                     clipboard.setText(AnnotatedString(msg.content))
                                     onShowMessage("Copied to clipboard")
                                 },
+                                onShare = {
+                                    val shareTitle = if (msg.role == MessageRole.USER.name) "Share Prompt" else "Share Kush AI Reply"
+                                    ChatExportHelper.sharePlainText(context, shareTitle, msg.content)
+                                },
                                 onCopiedToast = { onShowMessage("Copied to clipboard") },
-                                onRegenerate = onRegenerate
+                                onRegenerate = onRegenerate,
+                                onContinue = onContinue,
+                                onEditMessage = onEditMessage
                             )
                         }
 
@@ -277,6 +298,47 @@ fun ChatScreen(
                         VisionImageAttachmentPreview(
                             uri = uri,
                             onRemove = { onSelectImageUri(null) }
+                        )
+                    }
+                }
+            }
+
+            if (messages.isNotEmpty() || hardwareInfo.isWarm || hardwareInfo.isHot || preferences.lowPowerMode) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    val meterColor = when {
+                        contextUsage.ratio >= 0.9f -> MaterialTheme.colorScheme.error
+                        contextUsage.ratio >= 0.72f -> MaterialTheme.colorScheme.tertiary
+                        else -> MaterialTheme.colorScheme.primary
+                    }
+                    LinearProgressIndicator(
+                        progress = { contextUsage.ratio },
+                        color = meterColor,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("context_usage_meter")
+                    )
+                    Text(
+                        text = "ctx ${contextUsage.usedTokens}/${contextUsage.maxTokens}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = meterColor
+                    )
+                    if (hardwareInfo.isHot || hardwareInfo.isWarm || preferences.lowPowerMode) {
+                        val badgeText = when {
+                            hardwareInfo.isHot -> "${hardwareInfo.batteryTempC}°C HOT"
+                            hardwareInfo.isWarm -> "${hardwareInfo.batteryTempC}°C"
+                            else -> "LOW PWR"
+                        }
+                        Text(
+                            text = badgeText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (hardwareInfo.isHot) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary
                         )
                     }
                 }

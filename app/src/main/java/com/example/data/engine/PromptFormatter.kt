@@ -85,7 +85,7 @@ object PromptFormatter {
         return keptReversed.asReversed()
     }
 
-    private fun estimateTokens(text: String): Int {
+    fun estimateTokens(text: String): Int {
         if (text.isBlank()) return 0
         return ((text.length + 2) / 3).coerceAtLeast(1)
     }

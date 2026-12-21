@@ -6,11 +6,15 @@ import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.example.data.local.ChatTemplateType
+import com.example.data.local.DownloadQueueDao
+import com.example.data.local.DownloadQueueEntity
+import com.example.data.local.DownloadStatus
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.TimeUnit
 
@@ -27,22 +31,6 @@ data class CuratedGgufModel(
     val downloadUrl: String,
     val fileName: String
 )
-
-sealed interface DownloadState {
-    data object Idle : DownloadState
-    data class Downloading(
-        val modelId: String,
-        val modelName: String,
-        val bytesDownloaded: Long,
-        val totalBytes: Long
-    ) : DownloadState {
-        val progress: Float
-            get() = if (totalBytes > 0L) (bytesDownloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
-    }
-
-    data class Completed(val modelId: String, val modelName: String) : DownloadState
-    data class Failed(val message: String) : DownloadState
-}
 
 object CuratedModelRegistry {
     val models: List<CuratedGgufModel> = listOf(
@@ -114,12 +102,14 @@ object CuratedModelRegistry {
     )
 }
 
-class ModelDownloadManager(private val context: Context) {
+class ModelDownloadManager(
+    private val context: Context,
+    private val queueDao: DownloadQueueDao
+) {
     private val workManager = WorkManager.getInstance(context.applicationContext)
 
-    val downloadState: Flow<DownloadState> = workManager
-        .getWorkInfosForUniqueWorkFlow(GgufDownloadWorker.UNIQUE_WORK_NAME)
-        .map { infos -> mapWorkInfosToState(infos) }
+    val downloadQueue: Flow<List<DownloadQueueEntity>> = queueDao.observeQueue()
+    val speedById: StateFlow<Map<String, Long>> = DownloadControl.speedsBytesPerSec
 
     fun modelsDirectory(): File {
         return File(context.filesDir, "models").apply {
@@ -127,9 +117,9 @@ class ModelDownloadManager(private val context: Context) {
         }
     }
 
-    fun enqueueCuratedDownload(curated: CuratedGgufModel) {
-        enqueueDownload(
-            modelId = curated.id,
+    suspend fun enqueueCuratedDownload(curated: CuratedGgufModel): Result<String> =
+        enqueueOrResume(
+            id = curated.id,
             modelName = curated.name,
             modelTag = curated.tag,
             url = curated.downloadUrl,
@@ -139,31 +129,30 @@ class ModelDownloadManager(private val context: Context) {
             paramHint = curated.parameterLabel,
             templateName = curated.chatTemplate.name
         )
-    }
 
-    fun enqueueCustomUrlDownload(url: String): Result<Unit> {
+    suspend fun enqueueCustomUrlDownload(url: String): Result<String> {
         val cleanUrl = url.trim()
         if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
             return Result.failure(IllegalArgumentException("Enter a valid http(s) GGUF URL."))
         }
-        val fileName = cleanUrl.substringAfterLast('/').substringBefore('?').ifBlank { "custom-model.gguf" }
-        val displayName = fileName.removeSuffix(".gguf").removeSuffix(".GGUF")
-        enqueueDownload(
-            modelId = "custom-${fileName.hashCode()}",
+        val rawFileName = cleanUrl.substringAfterLast('/').substringBefore('?').ifBlank { "custom-model.gguf" }
+        val safeName = DownloadControl.sanitizeGgufFileName(rawFileName)
+        val displayName = safeName.removeSuffix(".gguf").removeSuffix(".GGUF")
+        return enqueueOrResume(
+            id = "custom-${safeName.lowercase().hashCode()}",
             modelName = displayName,
             modelTag = "",
             url = cleanUrl,
-            fileName = fileName,
+            fileName = safeName,
             archHint = "unknown",
             quantHint = "",
             paramHint = "",
             templateName = ChatTemplateType.AUTO.name
         )
-        return Result.success(Unit)
     }
 
-    private fun enqueueDownload(
-        modelId: String,
+    private suspend fun enqueueOrResume(
+        id: String,
         modelName: String,
         modelTag: String,
         url: String,
@@ -172,7 +161,152 @@ class ModelDownloadManager(private val context: Context) {
         quantHint: String,
         paramHint: String,
         templateName: String
-    ) {
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val safeName = DownloadControl.sanitizeGgufFileName(fileName)
+        val existing = queueDao.getById(id) ?: queueDao.getByFileName(safeName)
+        if (existing != null) {
+            return@withContext when (existing.statusEnum) {
+                DownloadStatus.DOWNLOADING -> Result.success("${existing.modelName} is already downloading")
+                DownloadStatus.QUEUED -> Result.success("${existing.modelName} is already in the queue")
+                DownloadStatus.PAUSED, DownloadStatus.FAILED -> {
+                    queueDao.updateStatus(existing.id, DownloadStatus.QUEUED.name, errorMessage = null)
+                    kickQueue()
+                    Result.success("Resumed ${existing.modelName} in download queue")
+                }
+                DownloadStatus.COMPLETED -> {
+                    val partSize = partFileFor(safeName).takeIf { it.exists() }?.length() ?: 0L
+                    val order = queueDao.getMaxOrder() + 1
+                    queueDao.upsert(
+                        existing.copy(
+                            status = DownloadStatus.QUEUED.name,
+                            bytesDownloaded = partSize,
+                            totalBytes = 0L,
+                            queueOrder = order,
+                            errorMessage = null,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                    kickQueue()
+                    Result.success("Added ${existing.modelName} to queue")
+                }
+            }
+        }
+
+        val partSize = partFileFor(safeName).takeIf { it.exists() }?.length() ?: 0L
+        val nextOrder = queueDao.getMaxOrder() + 1
+        val item = DownloadQueueEntity(
+            id = id,
+            modelName = modelName,
+            modelTag = modelTag,
+            url = url,
+            fileName = safeName,
+            archHint = archHint,
+            quantHint = quantHint,
+            paramHint = paramHint,
+            templateName = templateName,
+            status = DownloadStatus.QUEUED.name,
+            bytesDownloaded = partSize,
+            queueOrder = nextOrder
+        )
+        queueDao.upsert(item)
+        val activeOrQueuedCount = queueDao.getAll().count {
+            it.statusEnum == DownloadStatus.DOWNLOADING || it.statusEnum == DownloadStatus.QUEUED
+        }
+        kickQueue()
+        val msg = if (activeOrQueuedCount > 1) {
+            "Queued $modelName (#$activeOrQueuedCount in queue)"
+        } else {
+            "Started downloading $modelName"
+        }
+        Result.success(msg)
+    }
+
+    suspend fun pauseDownload(id: String) = withContext(Dispatchers.IO) {
+        val item = queueDao.getById(id) ?: return@withContext
+        if (item.statusEnum == DownloadStatus.DOWNLOADING) {
+            queueDao.updateStatus(id, DownloadStatus.PAUSED.name, errorMessage = null)
+            DownloadControl.requestInterrupt(id, DownloadInterrupt.PAUSE)
+        } else if (item.statusEnum == DownloadStatus.QUEUED) {
+            queueDao.updateStatus(id, DownloadStatus.PAUSED.name, errorMessage = null)
+        }
+    }
+
+    suspend fun resumeDownload(id: String) = withContext(Dispatchers.IO) {
+        val item = queueDao.getById(id) ?: return@withContext
+        if (item.statusEnum == DownloadStatus.PAUSED || item.statusEnum == DownloadStatus.FAILED) {
+            queueDao.updateStatus(id, DownloadStatus.QUEUED.name, errorMessage = null)
+            kickQueue()
+        }
+    }
+
+    suspend fun pauseAll() = withContext(Dispatchers.IO) {
+        val all = queueDao.getAll()
+        all.filter { it.statusEnum == DownloadStatus.QUEUED || it.statusEnum == DownloadStatus.DOWNLOADING }
+            .forEach { item ->
+                queueDao.updateStatus(item.id, DownloadStatus.PAUSED.name, errorMessage = null)
+                if (item.statusEnum == DownloadStatus.DOWNLOADING) {
+                    DownloadControl.requestInterrupt(item.id, DownloadInterrupt.PAUSE)
+                }
+            }
+    }
+
+    suspend fun resumeAll() = withContext(Dispatchers.IO) {
+        val all = queueDao.getAll()
+        val pausedOrFailed = all.filter {
+            it.statusEnum == DownloadStatus.PAUSED || it.statusEnum == DownloadStatus.FAILED
+        }
+        if (pausedOrFailed.isEmpty()) return@withContext
+        pausedOrFailed.forEach { item ->
+            queueDao.updateStatus(item.id, DownloadStatus.QUEUED.name, errorMessage = null)
+        }
+        kickQueue()
+    }
+
+    suspend fun cancelDownload(id: String) = withContext(Dispatchers.IO) {
+        val item = queueDao.getById(id) ?: return@withContext
+        val partFile = partFileFor(item.fileName)
+        if (item.statusEnum == DownloadStatus.DOWNLOADING) {
+            DownloadControl.requestInterrupt(id, DownloadInterrupt.CANCEL)
+            queueDao.deleteById(id)
+            runCatching { partFile.delete() }
+        } else {
+            queueDao.deleteById(id)
+            runCatching { partFile.delete() }
+        }
+    }
+
+    suspend fun moveUp(id: String) = withContext(Dispatchers.IO) {
+        val queued = queueDao.getAll().filter { it.statusEnum == DownloadStatus.QUEUED }
+        val idx = queued.indexOfFirst { it.id == id }
+        if (idx <= 0) return@withContext
+        val current = queued[idx]
+        val prev = queued[idx - 1]
+        queueDao.updateOrder(current.id, prev.queueOrder)
+        queueDao.updateOrder(prev.id, current.queueOrder)
+    }
+
+    suspend fun moveDown(id: String) = withContext(Dispatchers.IO) {
+        val queued = queueDao.getAll().filter { it.statusEnum == DownloadStatus.QUEUED }
+        val idx = queued.indexOfFirst { it.id == id }
+        if (idx < 0 || idx >= queued.lastIndex) return@withContext
+        val current = queued[idx]
+        val next = queued[idx + 1]
+        queueDao.updateOrder(current.id, next.queueOrder)
+        queueDao.updateOrder(next.id, current.queueOrder)
+    }
+
+    suspend fun clearCompleted() = withContext(Dispatchers.IO) {
+        queueDao.clearCompleted()
+    }
+
+    suspend fun resumePendingQueueOnLaunch() = withContext(Dispatchers.IO) {
+        val hasPending = queueDao.getAll().any {
+            it.statusEnum == DownloadStatus.QUEUED || it.statusEnum == DownloadStatus.DOWNLOADING
+        }
+        if (hasPending) kickQueue()
+    }
+
+    private fun kickQueue() {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
@@ -180,21 +314,6 @@ class ModelDownloadManager(private val context: Context) {
         val request = OneTimeWorkRequestBuilder<GgufDownloadWorker>()
             .setConstraints(constraints)
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
-            .addTag("$TAG_MODEL_ID$modelId")
-            .addTag("$TAG_MODEL_NAME$modelName")
-            .setInputData(
-                GgufDownloadWorker.buildInputData(
-                    modelId = modelId,
-                    modelName = modelName,
-                    modelTag = modelTag,
-                    url = url,
-                    fileName = fileName,
-                    archHint = archHint,
-                    quantHint = quantHint,
-                    paramHint = paramHint,
-                    templateName = templateName
-                )
-            )
             .build()
 
         workManager.enqueueUniqueWork(
@@ -204,52 +323,12 @@ class ModelDownloadManager(private val context: Context) {
         )
     }
 
-    fun cancelDownload() {
-        workManager.cancelUniqueWork(GgufDownloadWorker.UNIQUE_WORK_NAME)
-        modelsDirectory().listFiles { f -> f.name.endsWith(".part") }?.forEach { it.delete() }
-    }
-
-    fun clearDownloadState() {
-        workManager.pruneWork()
+    private fun partFileFor(fileName: String): File {
+        val safeName = DownloadControl.sanitizeGgufFileName(fileName)
+        return File(modelsDirectory(), "$safeName.part")
     }
 
     fun deleteModelFile(path: String) {
         runCatching { File(path).delete() }
-    }
-
-    private fun mapWorkInfosToState(infos: List<WorkInfo>): DownloadState {
-        val active = infos.firstOrNull {
-            it.state == WorkInfo.State.RUNNING || it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.BLOCKED
-        }
-        if (active != null) {
-            val tagId = active.tags.firstOrNull { it.startsWith(TAG_MODEL_ID) }?.removePrefix(TAG_MODEL_ID)
-            val tagName = active.tags.firstOrNull { it.startsWith(TAG_MODEL_NAME) }?.removePrefix(TAG_MODEL_NAME)
-            val id = active.progress.getString(GgufDownloadWorker.KEY_MODEL_ID) ?: tagId ?: "downloading"
-            val name = active.progress.getString(GgufDownloadWorker.KEY_MODEL_NAME)
-                ?: tagName
-                ?: if (active.state == WorkInfo.State.ENQUEUED) "Waiting for network..." else "Downloading GGUF..."
-            val bytes = active.progress.getLong(GgufDownloadWorker.KEY_BYTES_DOWNLOADED, 0L)
-            val total = active.progress.getLong(GgufDownloadWorker.KEY_TOTAL_BYTES, 0L)
-            return DownloadState.Downloading(id, name, bytes, total)
-        }
-
-        val latest = infos.lastOrNull() ?: return DownloadState.Idle
-        return when (latest.state) {
-            WorkInfo.State.SUCCEEDED -> {
-                val id = latest.outputData.getString(GgufDownloadWorker.KEY_MODEL_ID) ?: ""
-                val name = latest.outputData.getString(GgufDownloadWorker.KEY_MODEL_NAME) ?: "GGUF Model"
-                DownloadState.Completed(id, name)
-            }
-            WorkInfo.State.FAILED -> {
-                val err = latest.outputData.getString(GgufDownloadWorker.KEY_ERROR) ?: "Download failed"
-                DownloadState.Failed(err)
-            }
-            else -> DownloadState.Idle
-        }
-    }
-
-    companion object {
-        private const val TAG_MODEL_ID = "kush_model_id:"
-        private const val TAG_MODEL_NAME = "kush_model_name:"
     }
 }

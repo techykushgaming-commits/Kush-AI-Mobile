@@ -27,7 +27,10 @@ data class UserPreferences(
     val activeOllamaModel: String = "",
     val defaultThreads: Int = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 6),
     val themeMode: ThemeMode = ThemeMode.DARK,
-    val memoryTurnLimit: Int = 8 // -1 = Auto-fit to context, 0 = Current prompt only, >0 = Past prompt limit
+    val memoryTurnLimit: Int = 2, // -1 = Auto-fit to context, 0 = Current prompt only, >0 = Past prompt limit
+    val kvCachePersistence: Boolean = true,
+    val lowPowerMode: Boolean = false,
+    val autoThrottleThermal: Boolean = true
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -40,6 +43,9 @@ class UserPreferencesRepository(private val context: Context) {
         val DEFAULT_THREADS = intPreferencesKey("default_threads")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val MEMORY_TURN_LIMIT = intPreferencesKey("memory_turn_limit")
+        val KV_CACHE_PERSISTENCE = booleanPreferencesKey("kv_cache_persistence")
+        val LOW_POWER_MODE = booleanPreferencesKey("low_power_mode")
+        val AUTO_THROTTLE_THERMAL = booleanPreferencesKey("auto_throttle_thermal")
     }
 
     val preferences: Flow<UserPreferences> = context.dataStore.data.map { prefs ->
@@ -54,7 +60,10 @@ class UserPreferencesRepository(private val context: Context) {
             themeMode = prefs[Keys.THEME_MODE]?.let {
                 runCatching { ThemeMode.valueOf(it) }.getOrNull()
             } ?: ThemeMode.DARK,
-            memoryTurnLimit = prefs[Keys.MEMORY_TURN_LIMIT] ?: 8
+            memoryTurnLimit = prefs[Keys.MEMORY_TURN_LIMIT] ?: 2,
+            kvCachePersistence = prefs[Keys.KV_CACHE_PERSISTENCE] ?: true,
+            lowPowerMode = prefs[Keys.LOW_POWER_MODE] ?: false,
+            autoThrottleThermal = prefs[Keys.AUTO_THROTTLE_THERMAL] ?: true
         )
     }
 
@@ -110,6 +119,24 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun setMemoryTurnLimit(limit: Int) {
         context.dataStore.edit { prefs ->
             prefs[Keys.MEMORY_TURN_LIMIT] = limit.coerceIn(-1, 20)
+        }
+    }
+
+    suspend fun setKvCachePersistence(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.KV_CACHE_PERSISTENCE] = enabled
+        }
+    }
+
+    suspend fun setLowPowerMode(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.LOW_POWER_MODE] = enabled
+        }
+    }
+
+    suspend fun setAutoThrottleThermal(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.AUTO_THROTTLE_THERMAL] = enabled
         }
     }
 }

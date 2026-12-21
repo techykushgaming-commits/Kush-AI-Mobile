@@ -33,6 +33,15 @@ sealed interface GenerationChunk {
     data class Failed(val message: String) : GenerationChunk
 }
 
+data class BenchmarkResult(
+    val modelName: String,
+    val threads: Int,
+    val tokensGenerated: Int,
+    val ttftMs: Long,
+    val totalMs: Long,
+    val tokensPerSec: Double
+)
+
 class LocalLlamaEngine(
     private val contentResolver: ContentResolver
 ) {
@@ -40,9 +49,8 @@ class LocalLlamaEngine(
     private val mutex = Mutex()
 
     private var activeContextId: Int? = null
-    private var activeModelFd: ParcelFileDescriptor? = null
-    private var activeMmprojFd: ParcelFileDescriptor? = null
     private var activeLoadedModel: LocalModelEntity? = null
+    private var activeKvSessionKey: String? = null
 
     @Volatile
     private var tokenSink: ((String) -> Unit)? = null
@@ -98,9 +106,12 @@ class LocalLlamaEngine(
                     }
                 }
 
+                val modelFd = pfd.detachFd()
+                val mmprojFd = mmprojPfd?.detachFd()
+
                 val params = mutableMapOf<String, Any>(
                     "model" to uri.toString(),
-                    "model_fd" to pfd.fd,
+                    "model_fd" to modelFd,
                     "n_ctx" to model.contextLength.coerceIn(512, 8192),
                     "n_batch" to 512,
                     "n_threads" to model.threads.coerceIn(1, 12),
@@ -109,10 +120,11 @@ class LocalLlamaEngine(
                     "use_mlock" to false,
                     "embedding" to false
                 )
-                if (mmprojPfd != null) {
-                    params["mmproj_fd"] = mmprojPfd.fd
+                if (mmprojFd != null) {
+                    params["mmproj_fd"] = mmprojFd
                 }
 
+                // Ownership of detached FDs now belongs to native llama.cpp.
                 val result = llama.startEngine(params) { token ->
                     tokenSink?.invoke(token)
                 }
@@ -120,15 +132,11 @@ class LocalLlamaEngine(
                 val errorMsg = result?.get("error") as? String
                 val contextId = result?.get("contextId") as? Int
                 if (errorMsg != null || contextId == null) {
-                    pfd.close()
-                    mmprojPfd?.close()
                     val msg = errorMsg ?: "Failed to initialize llama.cpp context"
                     _loadState.value = EngineLoadState.Error(msg)
                     return@withContext Result.failure(IllegalStateException(msg))
                 }
 
-                activeModelFd = pfd
-                activeMmprojFd = mmprojPfd
                 activeContextId = contextId
                 activeLoadedModel = model
                 _loadState.value = EngineLoadState.Loaded(model.id, model.name, contextId)
@@ -147,7 +155,9 @@ class LocalLlamaEngine(
         systemPrompt: String,
         history: List<ChatMessageEntity>,
         pastPromptLimit: Int,
-        imageUris: List<Uri> = emptyList()
+        imageUris: List<Uri> = emptyList(),
+        kvCacheFile: File? = null,
+        threadOverride: Int? = null
     ): Flow<GenerationChunk> = channelFlow {
         if (imageUris.isNotEmpty() && model.mmprojUriOrPath.isNullOrBlank()) {
             send(GenerationChunk.Failed("Attach a vision mmproj.gguf to this model before sending images."))
@@ -193,6 +203,13 @@ class LocalLlamaEngine(
                 val formattedPrompt = buildPrompt(ctxId, templateType, model.architecture, systemPrompt, trimmedHistory)
                 val stopWords = PromptFormatter.defaultStopTokens(templateType, model.architecture)
 
+                val effectiveThreads = (threadOverride ?: model.threads).coerceIn(1, 12)
+                val sessionKey = kvCacheFile?.absolutePath
+                if (sessionKey != null && activeKvSessionKey != sessionKey && kvCacheFile.exists() && kvCacheFile.length() > 0L) {
+                    runCatching { llama.loadSession(ctxId, sessionKey).firstOrNull() }
+                    activeKvSessionKey = sessionKey
+                }
+
                 val startedAt = System.currentTimeMillis()
                 var tokenCount = 0
                 val buffer = StringBuilder()
@@ -207,10 +224,11 @@ class LocalLlamaEngine(
                     }
                 }
 
-                val imagePfds = mutableListOf<ParcelFileDescriptor>()
+                val openedImagePfds = mutableListOf<ParcelFileDescriptor>()
+                var imageFdsDetached = false
                 try {
                     imageUris.forEach { imgUri ->
-                        contentResolver.openFileDescriptor(imgUri, "r")?.let { imagePfds.add(it) }
+                        contentResolver.openFileDescriptor(imgUri, "r")?.let { openedImagePfds.add(it) }
                     }
 
                     val completionParams = mutableMapOf<String, Any>(
@@ -219,13 +237,15 @@ class LocalLlamaEngine(
                         "top_k" to model.topK,
                         "top_p" to model.topP,
                         "penalty_repeat" to model.repeatPenalty,
-                        "n_threads" to model.threads.coerceIn(1, 12),
+                        "n_threads" to effectiveThreads,
                         "n_predict" to model.maxTokens.coerceIn(64, 4096),
                         "stop" to stopWords,
                         "emit_partial_completion" to true
                     )
-                    if (imagePfds.isNotEmpty()) {
-                        completionParams["image_fds"] = imagePfds.map { it.fd }
+                    if (openedImagePfds.isNotEmpty()) {
+                        // Detach only after all image FDs open cleanly so native llama.cpp owns them.
+                        completionParams["image_fds"] = openedImagePfds.map { it.detachFd() }
+                        imageFdsDetached = true
                     }
 
                     val result = llama.launchCompletion(ctxId, completionParams)
@@ -234,6 +254,13 @@ class LocalLlamaEngine(
                     if (errorMsg != null) {
                         send(GenerationChunk.Failed(errorMsg))
                     } else {
+                        if (sessionKey != null && kvCacheFile != null) {
+                            runCatching {
+                                kvCacheFile.parentFile?.mkdirs()
+                                llama.saveSession(ctxId, sessionKey, model.contextLength.coerceIn(512, 8192)).firstOrNull()
+                                activeKvSessionKey = sessionKey
+                            }
+                        }
                         val finalText = (result?.get("text") as? String)?.takeIf { it.isNotBlank() }
                             ?: buffer.toString()
                         val cleaned = cleanStopArtifacts(finalText, stopWords)
@@ -244,11 +271,78 @@ class LocalLlamaEngine(
                     send(GenerationChunk.Failed(t.message ?: "Inference failed"))
                 } finally {
                     tokenSink = null
-                    imagePfds.forEach { pfd -> runCatching { pfd.close() } }
+                    if (!imageFdsDetached) {
+                        openedImagePfds.forEach { pfd -> runCatching { pfd.close() } }
+                    }
                 }
             }
         }
     }
+
+    suspend fun countTokens(text: String): Int = withContext(Dispatchers.IO) {
+        if (text.isBlank()) return@withContext 0
+        val ctxId = activeContextId ?: return@withContext PromptFormatter.estimateTokens(text)
+        runCatching {
+            val map = llama.tokenize(ctxId, text).firstOrNull()
+            @Suppress("UNCHECKED_CAST")
+            (map?.get("tokens") as? List<Any>)?.size
+        }.getOrNull() ?: PromptFormatter.estimateTokens(text)
+    }
+
+    suspend fun benchmarkModel(model: LocalModelEntity, threadCount: Int): Result<BenchmarkResult> =
+        withContext(Dispatchers.IO) {
+            val loaded = loadModel(model)
+            if (loaded.isFailure) {
+                return@withContext Result.failure(loaded.exceptionOrNull() ?: IllegalStateException("Failed to load model"))
+            }
+            val ctxId = activeContextId ?: return@withContext Result.failure(IllegalStateException("Context unavailable"))
+            mutex.withLock {
+                val safeThreads = threadCount.coerceIn(1, 12)
+                val benchPrompt = "Write a concise technical paragraph explaining how quantization reduces LLM memory usage on mobile devices."
+                val startedAt = System.currentTimeMillis()
+                var firstTokenAt = 0L
+                var tokenCount = 0
+                tokenSink = { token ->
+                    if (token.isNotEmpty()) {
+                        if (firstTokenAt == 0L) firstTokenAt = System.currentTimeMillis()
+                        tokenCount += 1
+                    }
+                }
+                try {
+                    val result = llama.launchCompletion(
+                        ctxId,
+                        mapOf(
+                            "prompt" to benchPrompt,
+                            "temperature" to 0.0,
+                            "n_threads" to safeThreads,
+                            "n_predict" to 64,
+                            "emit_partial_completion" to true
+                        )
+                    )
+                    val err = result?.get("error") as? String
+                    if (err != null) return@withLock Result.failure(IllegalStateException(err))
+                    val totalMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                    val ttftMs = if (firstTokenAt > 0L) (firstTokenAt - startedAt).coerceAtLeast(1L) else totalMs
+                    val genMs = (totalMs - ttftMs).coerceAtLeast(1L)
+                    val genTps = if (tokenCount > 1) (tokenCount - 1) / (genMs / 1000.0) else tokenCount / (totalMs / 1000.0)
+                    Result.success(
+                        BenchmarkResult(
+                            modelName = model.name,
+                            threads = safeThreads,
+                            tokensGenerated = tokenCount,
+                            ttftMs = ttftMs,
+                            totalMs = totalMs,
+                            tokensPerSec = genTps
+                        )
+                    )
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                } finally {
+                    tokenSink = null
+                    activeKvSessionKey = null
+                }
+            }
+        }
 
     suspend fun stopGeneration() = withContext(Dispatchers.IO) {
         val ctxId = activeContextId ?: return@withContext
@@ -309,9 +403,6 @@ class LocalLlamaEngine(
         }
         activeContextId = null
         activeLoadedModel = null
-        runCatching { activeModelFd?.close() }
-        activeModelFd = null
-        runCatching { activeMmprojFd?.close() }
-        activeMmprojFd = null
+        activeKvSessionKey = null
     }
 }

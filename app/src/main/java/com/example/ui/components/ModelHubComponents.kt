@@ -52,55 +52,18 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Speed
 import com.example.R
 import com.example.data.download.CuratedGgufModel
-import com.example.data.download.DownloadState
+import com.example.data.local.DownloadStatus
 import com.example.data.local.LocalModelEntity
 import com.example.data.preferences.UserPreferences
+import com.example.data.telemetry.CompatibilityEstimate
+import com.example.data.telemetry.CompatibilityLevel
 import com.example.ui.viewmodel.OllamaConnectionState
 import java.util.Locale
-
-@Composable
-fun DownloadProgressCard(
-    downloadState: DownloadState.Downloading,
-    onCancelDownload: () -> Unit
-) {
-    Card(
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Pulling ${downloadState.modelName}",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-                TextButton(onClick = onCancelDownload) { Text("Cancel") }
-            }
-            if (downloadState.totalBytes > 0L) {
-                LinearProgressIndicator(progress = { downloadState.progress }, modifier = Modifier.fillMaxWidth())
-                Text(
-                    text = "${formatBytes(downloadState.bytesDownloaded)} / ${formatBytes(downloadState.totalBytes)}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-            } else {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                Text(
-                    text = "${formatBytes(downloadState.bytesDownloaded)} downloaded...",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-            }
-        }
-    }
-}
 
 @Composable
 fun EmptyModelVaultCard(onPickGguf: () -> Unit) {
@@ -146,8 +109,10 @@ fun InstalledModelCard(
     isLoaded: Boolean,
     isLoading: Boolean,
     isSelected: Boolean,
+    compatibility: CompatibilityEstimate,
     onLoadAndChat: () -> Unit,
     onUnload: () -> Unit,
+    onBenchmark: () -> Unit,
     onEditModelfile: () -> Unit,
     onAttachMmproj: () -> Unit,
     onDetachMmproj: () -> Unit,
@@ -220,6 +185,10 @@ fun InstalledModelCard(
                 MetadataTag("ctx ${model.contextLength}")
             }
 
+            if (compatibility.level != CompatibilityLevel.GOOD) {
+                CompatibilityBadge(compatibility)
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -265,6 +234,10 @@ fun InstalledModelCard(
                     )
                 }
 
+                IconButton(onClick = onBenchmark, modifier = Modifier.testTag("bench_button_${model.id}")) {
+                    Icon(Icons.Default.Speed, contentDescription = "Benchmark model speed", tint = MaterialTheme.colorScheme.primary)
+                }
+
                 IconButton(onClick = onEditModelfile) {
                     Icon(Icons.Default.Tune, contentDescription = "Configure Modelfile")
                 }
@@ -281,8 +254,12 @@ fun InstalledModelCard(
 fun CuratedModelCard(
     model: CuratedGgufModel,
     isInstalled: Boolean,
-    isDownloading: Boolean,
-    onPull: () -> Unit
+    queueStatus: DownloadStatus?,
+    hasActiveQueue: Boolean,
+    compatibility: CompatibilityEstimate,
+    onPull: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit
 ) {
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -291,37 +268,89 @@ fun CuratedModelCard(
             .fillMaxWidth()
             .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
     ) {
-        Row(
-            modifier = Modifier.padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                contentAlignment = Alignment.Center
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Icon(Icons.Default.Memory, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-            }
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(model.name, style = MaterialTheme.typography.titleSmall)
-                Text(
-                    text = "${model.parameterLabel} • ${model.quantization} • ${model.sizeEstimate}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Text(model.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            FilledTonalButton(onClick = onPull, enabled = !isInstalled && !isDownloading) {
-                if (!isInstalled) {
-                    Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.Memory, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 }
-                Text(if (isInstalled) "Pulled" else "Pull")
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(model.name, style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        text = "${model.parameterLabel} • ${model.quantization} • ${model.sizeEstimate}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(model.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                val actionClick = when {
+                    isInstalled -> onPull
+                    queueStatus == DownloadStatus.DOWNLOADING || queueStatus == DownloadStatus.QUEUED -> onPause
+                    queueStatus == DownloadStatus.PAUSED || queueStatus == DownloadStatus.FAILED -> onResume
+                    else -> onPull
+                }
+                val actionLabel = when {
+                    isInstalled -> "Pulled"
+                    queueStatus == DownloadStatus.DOWNLOADING -> "Pause"
+                    queueStatus == DownloadStatus.QUEUED -> "Queued"
+                    queueStatus == DownloadStatus.PAUSED -> "Resume"
+                    queueStatus == DownloadStatus.FAILED -> "Retry"
+                    hasActiveQueue -> "Queue"
+                    else -> "Pull"
+                }
+                val actionIcon = when {
+                    isInstalled -> null
+                    queueStatus == DownloadStatus.DOWNLOADING || queueStatus == DownloadStatus.QUEUED -> Icons.Default.Pause
+                    queueStatus == DownloadStatus.PAUSED -> Icons.Default.PlayArrow
+                    queueStatus == DownloadStatus.FAILED -> Icons.Default.Refresh
+                    else -> Icons.Default.Download
+                }
+                FilledTonalButton(
+                    onClick = actionClick,
+                    enabled = !isInstalled,
+                    modifier = Modifier.testTag("curated_action_${model.id}")
+                ) {
+                    if (actionIcon != null) {
+                        Icon(actionIcon, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                    }
+                    Text(actionLabel, maxLines = 1, softWrap = false)
+                }
+            }
+            if (!isInstalled && compatibility.level != CompatibilityLevel.GOOD) {
+                CompatibilityBadge(compatibility)
             }
         }
+    }
+}
+
+@Composable
+private fun CompatibilityBadge(estimate: CompatibilityEstimate) {
+    val bg = if (estimate.level == CompatibilityLevel.INSUFFICIENT) {
+        MaterialTheme.colorScheme.errorContainer
+    } else {
+        MaterialTheme.colorScheme.tertiaryContainer
+    }
+    val fg = if (estimate.level == CompatibilityLevel.INSUFFICIENT) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        MaterialTheme.colorScheme.onTertiaryContainer
+    }
+    Surface(shape = RoundedCornerShape(10.dp), color = bg, modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = estimate.message,
+            style = MaterialTheme.typography.labelSmall,
+            color = fg,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+        )
     }
 }
 
@@ -329,7 +358,7 @@ fun CuratedModelCard(
 fun CustomUrlPullCard(
     customUrl: String,
     onCustomUrlChange: (String) -> Unit,
-    isDownloading: Boolean,
+    hasActiveQueue: Boolean,
     onPullCustomUrl: (String) -> Unit
 ) {
     Card(
@@ -345,7 +374,7 @@ fun CustomUrlPullCard(
                 Text("Pull Custom GGUF URL", style = MaterialTheme.typography.titleMedium)
             }
             Text(
-                text = "Paste any direct Hugging Face resolve link ending in .gguf to download resumably for offline inference.",
+                text = "Paste any direct Hugging Face resolve link ending in .gguf. Add multiple URLs to build a resumable download queue.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -360,14 +389,14 @@ fun CustomUrlPullCard(
             )
             Button(
                 onClick = { onPullCustomUrl(customUrl) },
-                enabled = customUrl.isNotBlank() && !isDownloading,
+                enabled = customUrl.isNotBlank(),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("pull_custom_url_button")
             ) {
                 Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("kush pull URL")
+                Text(if (hasActiveQueue) "Add URL to Queue" else "kush pull URL")
             }
         }
     }

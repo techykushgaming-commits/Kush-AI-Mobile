@@ -1,11 +1,9 @@
 package com.example.ui.viewmodel
 
-import android.app.ActivityManager
 import android.app.Application
-import android.content.Context
 import android.net.Uri
-import android.os.Build
 import com.example.data.engine.GenerationChunk
+import com.example.data.engine.PromptFormatter
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ChatSessionEntity
 import com.example.data.local.LocalModelEntity
@@ -14,15 +12,10 @@ import com.example.data.preferences.UserPreferences
 import com.example.data.remote.OllamaChatOptions
 import com.example.data.remote.OllamaRemoteModel
 import com.example.data.repository.KushRepository
+import com.example.data.telemetry.DeviceHardwareInfo
+import com.example.data.telemetry.DeviceTelemetry
 import kotlinx.coroutines.flow.Flow
 import java.util.UUID
-
-data class DeviceHardwareInfo(
-    val totalRamMb: Long,
-    val availableRamMb: Long,
-    val cpuCores: Int,
-    val arch: String
-)
 
 sealed interface OllamaConnectionState {
     data object Idle : OllamaConnectionState
@@ -31,35 +24,65 @@ sealed interface OllamaConnectionState {
     data class Error(val message: String) : OllamaConnectionState
 }
 
-fun readDeviceHardwareInfo(application: Application): DeviceHardwareInfo {
-    val am = application.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-    val memInfo = ActivityManager.MemoryInfo()
-    am.getMemoryInfo(memInfo)
-    val totalMb = memInfo.totalMem / (1024L * 1024L)
-    val availMb = memInfo.availMem / (1024L * 1024L)
-    val cores = Runtime.getRuntime().availableProcessors()
-    val abi = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
-    return DeviceHardwareInfo(
-        totalRamMb = totalMb,
-        availableRamMb = availMb,
-        cpuCores = cores,
-        arch = abi
-    )
+data class BranchInfo(
+    val groupId: String,
+    val currentIndex: Int,
+    val totalCount: Int,
+    val prevMessageId: String?,
+    val nextMessageId: String?
+)
+
+data class ContextUsage(
+    val usedTokens: Int,
+    val maxTokens: Int
+) {
+    val ratio: Float get() = if (maxTokens > 0) (usedTokens.toFloat() / maxTokens.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
+fun readDeviceHardwareInfo(application: Application): DeviceHardwareInfo =
+    DeviceTelemetry.read(application)
+
+fun computeBranchInfoMap(allMessages: List<ChatMessageEntity>): Map<String, BranchInfo> {
+    val grouped = allMessages
+        .filter { it.branchGroupId.isNotBlank() }
+        .groupBy { it.branchGroupId }
+
+    val result = mutableMapOf<String, BranchInfo>()
+    grouped.forEach { (groupId, siblingsRaw) ->
+        if (siblingsRaw.size <= 1) return@forEach
+        val siblings = siblingsRaw.sortedWith(compareBy({ it.branchIndex }, { it.createdAt }))
+        siblings.forEachIndexed { idx, msg ->
+            result[msg.id] = BranchInfo(
+                groupId = groupId,
+                currentIndex = idx,
+                totalCount = siblings.size,
+                prevMessageId = siblings.getOrNull(idx - 1)?.id,
+                nextMessageId = siblings.getOrNull(idx + 1)?.id
+            )
+        }
+    }
+    return result
 }
 
 fun buildKushHelpText(): String =
     "Kush AI Commands:\n" +
         "• /clear — Clear current chat\n" +
         "• /system <prompt> — Update system prompt\n" +
-        "• /stats — Show RAM, CPU & loaded model info\n" +
+        "• /stats — Show RAM, storage, battery & model stats\n" +
         "• /unload — Free GGUF weights\n" +
         "• /help — Show reference"
 
-fun buildKushStatsText(loadedModelName: String?, hw: DeviceHardwareInfo): String =
-    "Device Telemetry:\n" +
-        "• Loaded GGUF: ${loadedModelName ?: "None"}\n" +
-        "• RAM Available: ${hw.availableRamMb} MB / ${hw.totalRamMb} MB\n" +
-        "• CPU Cores: ${hw.cpuCores} (${hw.arch})"
+fun buildKushStatsText(loadedModelName: String?, hw: DeviceHardwareInfo): String = buildString {
+    appendLine("Device Telemetry:")
+    appendLine("• Loaded GGUF: ${loadedModelName ?: "None"}")
+    appendLine("• RAM Free: ${hw.availableRamMb} MB / ${hw.totalRamMb} MB")
+    if (hw.freeStorageMb > 0L) appendLine("• Storage Free: ${hw.freeStorageMb} MB")
+    if (hw.batteryPercent >= 0) {
+        val tempStr = if (hw.batteryTempC > 0f) " • ${hw.batteryTempC}°C" else ""
+        appendLine("• Battery: ${hw.batteryPercent}%$tempStr")
+    }
+    append("• CPU Cores: ${hw.cpuCores} (${hw.arch})")
+}
 
 fun buildInferenceStream(
     repository: KushRepository,
@@ -68,7 +91,8 @@ fun buildInferenceStream(
     useRemote: Boolean,
     localModel: LocalModelEntity?,
     prefs: UserPreferences,
-    imageUris: List<Uri>
+    imageUris: List<Uri>,
+    threadOverride: Int? = null
 ): Flow<GenerationChunk> {
     val sysPrompt = if (!useRemote && localModel != null) {
         localModel.systemPrompt.ifBlank { session.systemPrompt }
@@ -91,12 +115,19 @@ fun buildInferenceStream(
             pastPromptLimit = prefs.memoryTurnLimit
         )
     } else {
+        val kvFile = if (prefs.kvCachePersistence && localModel != null && imageUris.isEmpty()) {
+            repository.kvCacheFileFor(session.id, localModel.id)
+        } else {
+            null
+        }
         repository.generateLocalStream(
             model = localModel!!,
             systemPrompt = sysPrompt,
             history = history,
             pastPromptLimit = prefs.memoryTurnLimit,
-            imageUris = imageUris
+            imageUris = imageUris,
+            kvCacheFile = kvFile,
+            threadOverride = threadOverride
         )
     }
 }
@@ -106,25 +137,53 @@ suspend fun collectInferenceStream(
     sessionId: String,
     repository: KushRepository,
     onProgress: (text: String, tokens: Int, tps: Double) -> Unit,
-    onErrorEvent: suspend (String) -> Unit
+    onErrorEvent: suspend (String) -> Unit,
+    branchGroupId: String = "",
+    branchIndex: Int = 0,
+    extendTarget: ChatMessageEntity? = null
 ) {
     val partialBuilder = StringBuilder()
     var lastTps = 0.0
     var lastTokens = 0
     var finalSaved = false
 
+    fun mergeExtended(base: String, continuation: String): String {
+        val cleanBase = base.trimEnd()
+        val cleanCont = continuation.trimStart()
+        if (cleanCont.isEmpty()) return cleanBase
+        val sep = if (cleanBase.isEmpty() || cleanBase.endsWith('\n') || cleanCont.startsWith('\n') ||
+            cleanCont.firstOrNull()?.let { it in listOf('.', ',', '!', '?', ':', ';') } == true
+        ) "" else " "
+        return cleanBase + sep + cleanCont
+    }
+
     suspend fun saveMsg(content: String, tps: Double, tokens: Int, durationMs: Long) {
-        repository.saveMessage(
-            ChatMessageEntity(
-                id = UUID.randomUUID().toString(),
-                sessionId = sessionId,
-                role = MessageRole.ASSISTANT.name,
-                content = content,
-                tokensPerSec = tps,
-                tokenCount = tokens,
-                durationMs = durationMs
+        if (extendTarget != null) {
+            val combined = mergeExtended(extendTarget.content, content)
+            repository.saveMessage(
+                extendTarget.copy(
+                    content = combined,
+                    tokensPerSec = tps,
+                    tokenCount = extendTarget.tokenCount + tokens,
+                    durationMs = extendTarget.durationMs + durationMs
+                )
             )
-        )
+        } else {
+            repository.saveMessage(
+                ChatMessageEntity(
+                    id = UUID.randomUUID().toString(),
+                    sessionId = sessionId,
+                    role = MessageRole.ASSISTANT.name,
+                    content = content,
+                    tokensPerSec = tps,
+                    tokenCount = tokens,
+                    durationMs = durationMs,
+                    branchGroupId = branchGroupId,
+                    branchIndex = branchIndex,
+                    isActiveBranch = true
+                )
+            )
+        }
     }
 
     try {
@@ -134,7 +193,12 @@ suspend fun collectInferenceStream(
                     partialBuilder.append(chunk.text)
                     lastTokens = chunk.totalTokens
                     lastTps = chunk.tokensPerSec
-                    onProgress(partialBuilder.toString(), lastTokens, lastTps)
+                    val display = if (extendTarget != null) {
+                        mergeExtended(extendTarget.content, partialBuilder.toString())
+                    } else {
+                        partialBuilder.toString()
+                    }
+                    onProgress(display, lastTokens, lastTps)
                 }
                 is GenerationChunk.Completed -> {
                     val content = chunk.fullText.ifBlank { partialBuilder.toString() }.trim()
@@ -158,6 +222,35 @@ suspend fun collectInferenceStream(
             saveMsg(partialBuilder.toString().trim(), lastTps, lastTokens, 0L)
         }
     }
+}
+
+suspend fun calculateContextUsage(
+    activeMessages: List<ChatMessageEntity>,
+    systemPrompt: String,
+    memoryTurnLimit: Int,
+    contextLength: Int,
+    maxPredictTokens: Int,
+    repository: KushRepository,
+    isLocalLoaded: Boolean
+): ContextUsage {
+    val trimmed = PromptFormatter.trimHistory(
+        history = activeMessages,
+        systemPrompt = systemPrompt,
+        pastPromptLimit = memoryTurnLimit,
+        contextLength = contextLength,
+        maxPredictTokens = maxPredictTokens
+    )
+    val joined = buildString {
+        if (systemPrompt.isNotBlank()) appendLine(systemPrompt)
+        trimmed.forEach { appendLine(it.content) }
+    }
+    val tokens = if (isLocalLoaded && joined.isNotBlank()) {
+        repository.countTokens(joined)
+    } else {
+        PromptFormatter.estimateTokens(joined)
+    }
+    val framed = tokens + (trimmed.size * 8) + if (systemPrompt.isNotBlank()) 16 else 0
+    return ContextUsage(usedTokens = framed, maxTokens = contextLength)
 }
 
 suspend fun executeSlashCommand(
@@ -224,4 +317,40 @@ suspend fun restoreSessionModelBinding(
             repository.setActiveLocalModelId(matchingModel.id)
         }
     }
+}
+
+suspend fun applyEditedUserMessage(
+    repository: KushRepository,
+    session: ChatSessionEntity,
+    target: ChatMessageEntity,
+    newContent: String,
+    resend: Boolean
+): List<ChatMessageEntity>? {
+    val trimmed = newContent.trim()
+    if (trimmed.isEmpty()) return null
+    val updated = target.copy(content = trimmed)
+    val allMessages = repository.getMessages(session.id)
+    val targetIdx = allMessages.indexOfFirst { it.id == target.id }
+    if (targetIdx < 0) return null
+
+    repository.saveMessage(updated)
+
+    val firstUserId = allMessages.firstOrNull { it.role == MessageRole.USER.name }?.id
+    if (firstUserId == target.id) {
+        val cleanTitle = trimmed.lineSequence().firstOrNull()?.take(42).orEmpty().ifBlank { session.title }
+        repository.updateSessionTitle(session.id, cleanTitle)
+    }
+
+    if (!resend) return null
+
+    val trailingIds = if (targetIdx + 1 < allMessages.size) {
+        allMessages.subList(targetIdx + 1, allMessages.size).map { it.id }
+    } else {
+        emptyList()
+    }
+    if (trailingIds.isNotEmpty()) {
+        repository.deleteMessagesByIds(trailingIds)
+    }
+    repository.deleteKvCacheForSession(session.id)
+    return allMessages.subList(0, targetIdx) + updated
 }

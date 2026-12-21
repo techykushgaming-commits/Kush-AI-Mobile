@@ -54,8 +54,10 @@ import com.example.data.local.ChatTemplateType
 import com.example.data.local.LocalModelEntity
 import com.example.data.preferences.ThemeMode
 import com.example.data.preferences.UserPreferences
+import com.example.data.telemetry.DeviceHardwareInfo
 import com.example.ui.components.AiMemoryCard
 import com.example.ui.components.ParameterSlider
+import com.example.ui.components.PerformanceThermalCard
 import com.example.ui.components.StudioAppearanceCard
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import java.util.Locale
@@ -73,11 +75,15 @@ private val personaPresets = listOf(
 fun ModelfileScreen(
     activeModel: LocalModelEntity?,
     preferences: UserPreferences,
+    hardwareInfo: DeviceHardwareInfo,
     onSaveModelConfig: (LocalModelEntity) -> Unit,
     onNavigateToModels: () -> Unit,
     onSetThemeMode: (ThemeMode) -> Unit,
     onSetDefaultThreads: (Int) -> Unit,
     onSetMemoryTurnLimit: (Int) -> Unit,
+    onSetKvCachePersistence: (Boolean) -> Unit,
+    onSetLowPowerMode: (Boolean) -> Unit,
+    onSetAutoThrottleThermal: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val clipboard = LocalClipboardManager.current
@@ -424,6 +430,16 @@ fun ModelfileScreen(
                 AiMemoryCard(
                     memoryTurnLimit = preferences.memoryTurnLimit,
                     onSetMemoryTurnLimit = onSetMemoryTurnLimit
+                )
+            }
+
+            item {
+                PerformanceThermalCard(
+                    preferences = preferences,
+                    hardwareInfo = hardwareInfo,
+                    onSetKvCachePersistence = onSetKvCachePersistence,
+                    onSetLowPowerMode = onSetLowPowerMode,
+                    onSetAutoThrottleThermal = onSetAutoThrottleThermal
                 )
             }
 

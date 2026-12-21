@@ -23,6 +23,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Close
@@ -31,6 +34,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -66,6 +70,7 @@ import com.example.data.engine.EngineLoadState
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.LocalModelEntity
 import com.example.data.local.MessageRole
+import com.example.ui.viewmodel.BranchInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -329,26 +334,24 @@ fun ChatMessageBubble(
     message: ChatMessageEntity,
     isLastAssistant: Boolean,
     isGenerating: Boolean,
+    branchInfo: BranchInfo?,
+    onSwitchBranch: (groupId: String, targetId: String) -> Unit,
     onCopy: () -> Unit,
+    onShare: () -> Unit,
     onCopiedToast: () -> Unit,
-    onRegenerate: () -> Unit
+    onRegenerate: () -> Unit,
+    onContinue: () -> Unit,
+    onEditMessage: (message: ChatMessageEntity, newContent: String, resend: Boolean) -> Unit
 ) {
     when (message.role) {
         MessageRole.USER.name -> {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                Surface(
-                    shape = RoundedCornerShape(20.dp, 20.dp, 4.dp, 20.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.widthIn(max = 320.dp)
-                ) {
-                    Text(
-                        text = message.content,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
-                    )
-                }
-            }
+            UserMessageBubbleWithMenu(
+                message = message,
+                isGenerating = isGenerating,
+                onCopyAll = { onCopy() },
+                onShare = { onShare() },
+                onEditMessage = onEditMessage
+            )
         }
 
         MessageRole.SYSTEM.name -> {
@@ -376,27 +379,51 @@ fun ChatMessageBubble(
                     .background(MaterialTheme.colorScheme.surfaceContainerLow)
                     .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(18.dp))
                     .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 MarkdownMessageText(content = message.content, onCopied = onCopiedToast)
+
+                if (message.tokenCount > 0) {
+                    val tpsStr = String.format(Locale.US, "%.1f", message.tokensPerSec)
+                    Text(
+                        text = "$tpsStr tok/s • ${message.tokenCount} tok",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.tertiary
+                    )
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    if (message.tokenCount > 0) {
-                        val tpsStr = String.format(Locale.US, "%.1f", message.tokensPerSec)
-                        Text(
-                            text = "$tpsStr tok/s • ${message.tokenCount} tok",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.tertiary
-                        )
+                    if (branchInfo != null && branchInfo.totalCount > 1) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { branchInfo.prevMessageId?.let { onSwitchBranch(branchInfo.groupId, it) } },
+                                enabled = branchInfo.prevMessageId != null && !isGenerating,
+                                modifier = Modifier.size(48.dp).testTag("branch_prev_button")
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Previous reply", modifier = Modifier.size(18.dp))
+                            }
+                            Text(
+                                text = "${branchInfo.currentIndex + 1}/${branchInfo.totalCount}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            IconButton(
+                                onClick = { branchInfo.nextMessageId?.let { onSwitchBranch(branchInfo.groupId, it) } },
+                                enabled = branchInfo.nextMessageId != null && !isGenerating,
+                                modifier = Modifier.size(48.dp).testTag("branch_next_button")
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Next reply", modifier = Modifier.size(18.dp))
+                            }
+                        }
                     } else {
                         Spacer(modifier = Modifier.width(1.dp))
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = onCopy, modifier = Modifier.size(48.dp)) {
                             Icon(
                                 imageVector = Icons.Outlined.ContentCopy,
@@ -405,8 +432,24 @@ fun ChatMessageBubble(
                                 modifier = Modifier.size(18.dp)
                             )
                         }
+                        IconButton(onClick = onShare, modifier = Modifier.size(48.dp).testTag("share_response_button")) {
+                            Icon(
+                                imageVector = Icons.Outlined.Share,
+                                contentDescription = "Share response",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                         if (isLastAssistant && !isGenerating) {
-                            IconButton(onClick = onRegenerate, modifier = Modifier.size(48.dp)) {
+                            IconButton(onClick = onContinue, modifier = Modifier.size(48.dp).testTag("continue_response_button")) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                                    contentDescription = "Continue generating",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            IconButton(onClick = onRegenerate, modifier = Modifier.size(48.dp).testTag("regenerate_response_button")) {
                                 Icon(
                                     imageVector = Icons.Default.Refresh,
                                     contentDescription = "Regenerate response",

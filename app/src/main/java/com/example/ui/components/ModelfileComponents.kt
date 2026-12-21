@@ -68,6 +68,7 @@ fun AiMemoryCard(
             ) {
                 listOf(
                     0 to "None (0)",
+                    2 to "2",
                     4 to "4",
                     8 to "8",
                     16 to "16",
@@ -167,3 +168,87 @@ fun ParameterSlider(
         )
     }
 }
+
+@Composable
+fun PerformanceThermalCard(
+    preferences: UserPreferences,
+    hardwareInfo: com.example.data.telemetry.DeviceHardwareInfo,
+    onSetKvCachePersistence: (Boolean) -> Unit,
+    onSetLowPowerMode: (Boolean) -> Unit,
+    onSetAutoThrottleThermal: (Boolean) -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(18.dp))
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("PERFORMANCE & THERMALS", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                if (hardwareInfo.batteryTempC > 0f) {
+                    Text(
+                        text = "${hardwareInfo.batteryTempC}°C • ${hardwareInfo.batteryPercent}%",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (hardwareInfo.isHot) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary
+                    )
+                }
+            }
+
+            ToggleSettingRow(
+                title = "KV Cache Persistence",
+                subtitle = "Save & restore llama.cpp session state to speed up returning to a chat.",
+                checked = preferences.kvCachePersistence,
+                testTag = "toggle_kv_cache",
+                onCheckedChange = onSetKvCachePersistence
+            )
+            ToggleSettingRow(
+                title = "Low-Power Thread Cap",
+                subtitle = "Cap generation to 2 CPU threads to save battery and keep the device cool.",
+                checked = preferences.lowPowerMode,
+                testTag = "toggle_low_power",
+                onCheckedChange = onSetLowPowerMode
+            )
+            ToggleSettingRow(
+                title = "Auto Thermal Throttle",
+                subtitle = "Automatically reduce threads if battery temperature reaches 41°C.",
+                checked = preferences.autoThrottleThermal,
+                testTag = "toggle_thermal_throttle",
+                onCheckedChange = onSetAutoThrottleThermal
+            )
+        }
+    }
+}
+
+@Composable
+private fun ToggleSettingRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    testTag: String,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        androidx.compose.material3.Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.testTag(testTag)
+        )
+    }
+}
+

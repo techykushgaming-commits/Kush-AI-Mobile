@@ -155,10 +155,10 @@ class KushEngineUnitTest {
     }
 
     @Test
-    fun ggufDownloadWorker_buildsValidInputDataForCuratedRegistry() {
+    fun downloadQueueEntity_buildsValidEntryForCuratedRegistry() {
         val sample = com.example.data.download.CuratedModelRegistry.models.first()
-        val data = com.example.data.download.GgufDownloadWorker.buildInputData(
-            modelId = sample.id,
+        val entry = com.example.data.local.DownloadQueueEntity(
+            id = sample.id,
             modelName = sample.name,
             modelTag = sample.tag,
             url = sample.downloadUrl,
@@ -166,10 +166,14 @@ class KushEngineUnitTest {
             archHint = sample.architecture,
             quantHint = sample.quantization,
             paramHint = sample.parameterLabel,
-            templateName = sample.chatTemplate.name
+            templateName = sample.chatTemplate.name,
+            bytesDownloaded = 250L,
+            totalBytes = 1000L
         )
-        assertEquals(sample.id, data.getString(com.example.data.download.GgufDownloadWorker.KEY_MODEL_ID))
-        assertEquals(sample.downloadUrl, data.getString(com.example.data.download.GgufDownloadWorker.KEY_URL))
+        assertEquals(sample.id, entry.id)
+        assertEquals(sample.downloadUrl, entry.url)
+        assertEquals(com.example.data.local.DownloadStatus.QUEUED, entry.statusEnum)
+        assertEquals(0.25f, entry.progress, 0.001f)
         assertTrue(sample.fileName.endsWith(".gguf"))
     }
 }

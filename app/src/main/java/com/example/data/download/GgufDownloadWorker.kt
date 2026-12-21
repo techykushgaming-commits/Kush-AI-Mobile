@@ -2,11 +2,12 @@ package com.example.data.download
 
 import android.content.Context
 import androidx.work.CoroutineWorker
-import androidx.work.Data
 import androidx.work.WorkerParameters
-import androidx.work.workDataOf
 import com.example.data.engine.GgufInspector
 import com.example.data.local.ChatTemplateType
+import com.example.data.local.DownloadQueueDao
+import com.example.data.local.DownloadQueueEntity
+import com.example.data.local.DownloadStatus
 import com.example.data.local.KushDatabase
 import com.example.data.local.LocalModelEntity
 import com.example.data.local.ModelSourceType
@@ -35,59 +36,83 @@ class GgufDownloadWorker(
         .build()
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
-        val modelId = inputData.getString(KEY_MODEL_ID) ?: return@withContext Result.failure()
-        val modelName = inputData.getString(KEY_MODEL_NAME) ?: "GGUF Model"
-        val modelTag = inputData.getString(KEY_MODEL_TAG) ?: ""
-        val url = inputData.getString(KEY_URL) ?: return@withContext Result.failure()
-        val fileName = inputData.getString(KEY_FILE_NAME) ?: "model.gguf"
-        val archHint = inputData.getString(KEY_ARCH_HINT) ?: "unknown"
-        val quantHint = inputData.getString(KEY_QUANT_HINT) ?: ""
-        val paramHint = inputData.getString(KEY_PARAM_HINT) ?: ""
-        val templateName = inputData.getString(KEY_TEMPLATE_NAME) ?: ChatTemplateType.AUTO.name
-
+        val db = KushDatabase.getInstance(applicationContext)
+        val queueDao = db.downloadQueueDao()
         val modelsDir = File(applicationContext.filesDir, "models").apply {
             if (!exists()) mkdirs()
         }
-        val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-            .let { if (it.endsWith(".gguf", ignoreCase = true)) it else "$it.gguf" }
+
+        while (true) {
+            if (isStopped) return@withContext Result.retry()
+            val item = queueDao.getNextActiveOrQueued() ?: break
+            val outcome = processItem(db, queueDao, modelsDir, item)
+            if (outcome == ItemOutcome.RETRY_WORKER) {
+                return@withContext Result.retry()
+            }
+        }
+
+        Result.success()
+    }
+
+    private enum class ItemOutcome {
+        NEXT_ITEM,
+        RETRY_WORKER
+    }
+
+    private suspend fun processItem(
+        db: KushDatabase,
+        queueDao: DownloadQueueDao,
+        modelsDir: File,
+        item: DownloadQueueEntity
+    ): ItemOutcome {
+        val safeName = DownloadControl.sanitizeGgufFileName(item.fileName)
         val targetFile = File(modelsDir, safeName)
         val partFile = File(modelsDir, "$safeName.part")
 
         var downloaded = if (partFile.exists()) partFile.length() else 0L
-        var totalBytes = 0L
+        var totalBytes = item.totalBytes
+
+        queueDao.updateStatus(item.id, DownloadStatus.DOWNLOADING.name, errorMessage = null)
+        queueDao.updateProgress(item.id, downloaded, totalBytes)
+
+        var lastDbProgress = 0L
+        var speedSampleStartTime = System.currentTimeMillis()
+        var speedSampleBytes = downloaded
+
+        val reqBuilder = Request.Builder().url(item.url.trim()).get()
+        if (downloaded > 0L) {
+            reqBuilder.header("Range", "bytes=$downloaded-")
+        }
+        val call = client.newCall(reqBuilder.build())
+        DownloadControl.registerCall(item.id, call)
 
         try {
-            val reqBuilder = Request.Builder().url(url.trim()).get()
-            if (downloaded > 0L) {
-                reqBuilder.header("Range", "bytes=$downloaded-")
-            }
-            val call = client.newCall(reqBuilder.build())
-
             call.execute().use { response ->
                 when (response.code) {
                     416 -> {
-                        // Partial file may already be complete or server range mismatched; restart cleanly
                         if (partFile.exists() && partFile.length() > 0L) {
                             val check = GgufInspector.inspectFromFile(partFile)
                             if (!check.isValidGguf) {
                                 partFile.delete()
-                                return@withContext Result.retry()
+                                queueDao.updateProgress(item.id, 0L, 0L)
+                                return ItemOutcome.RETRY_WORKER
                             }
                         } else {
                             partFile.delete()
-                            return@withContext Result.retry()
+                            queueDao.updateProgress(item.id, 0L, 0L)
+                            return ItemOutcome.RETRY_WORKER
                         }
                     }
+
                     in 200..299 -> {
-                        val body = response.body ?: return@withContext failWith(
-                            partFile = partFile,
-                            deletePart = false,
-                            message = "Empty response body"
-                        )
+                        val body = response.body ?: run {
+                            queueDao.updateStatus(item.id, DownloadStatus.FAILED.name, "Empty response body")
+                            return ItemOutcome.NEXT_ITEM
+                        }
                         val isResume = response.code == 206
                         if (!isResume && downloaded > 0L) {
-                            // Server ignored Range header; restart from 0
                             downloaded = 0L
+                            speedSampleBytes = 0L
                         }
                         val contentLen = body.contentLength().coerceAtLeast(0L)
                         totalBytes = if (isResume && contentLen > 0L) {
@@ -95,63 +120,91 @@ class GgufDownloadWorker(
                         } else {
                             parseTotalFromContentRange(response.header("Content-Range")) ?: contentLen
                         }
+                        queueDao.updateProgress(item.id, downloaded, totalBytes)
 
-                        setProgress(
-                            workDataOf(
-                                KEY_MODEL_ID to modelId,
-                                KEY_MODEL_NAME to modelName,
-                                KEY_BYTES_DOWNLOADED to downloaded,
-                                KEY_TOTAL_BYTES to totalBytes
-                            )
-                        )
-
-                        var lastEmit = 0L
                         body.byteStream().use { input ->
                             FileOutputStream(partFile, isResume).use { output ->
                                 val buffer = ByteArray(64 * 1024)
                                 var bytesRead: Int
                                 while (input.read(buffer).also { bytesRead = it } != -1) {
+                                    val interrupt = handleInterruptIfNeeded(queueDao, item, partFile, downloaded, totalBytes)
+                                    if (interrupt != null) return interrupt
                                     if (isStopped) {
-                                        return@withContext Result.retry()
+                                        queueDao.updateProgress(item.id, downloaded, totalBytes)
+                                        return ItemOutcome.RETRY_WORKER
                                     }
+
                                     output.write(buffer, 0, bytesRead)
                                     downloaded += bytesRead
+
                                     val now = System.currentTimeMillis()
-                                    if (now - lastEmit > 200L) {
-                                        lastEmit = now
-                                        setProgress(
-                                            workDataOf(
-                                                KEY_MODEL_ID to modelId,
-                                                KEY_MODEL_NAME to modelName,
-                                                KEY_BYTES_DOWNLOADED to downloaded,
-                                                KEY_TOTAL_BYTES to totalBytes
-                                            )
-                                        )
+                                    val elapsed = now - lastDbProgress
+                                    if (elapsed >= 250L) {
+                                        lastDbProgress = now
+                                        val speedElapsed = (now - speedSampleStartTime).coerceAtLeast(1L)
+                                        val deltaBytes = (downloaded - speedSampleBytes).coerceAtLeast(0L)
+                                        val bps = (deltaBytes * 1000L) / speedElapsed
+                                        if (speedElapsed >= 750L) {
+                                            speedSampleStartTime = now
+                                            speedSampleBytes = downloaded
+                                        }
+                                        DownloadControl.setSpeed(item.id, bps)
+                                        queueDao.updateProgress(item.id, downloaded, totalBytes)
+                                        val latestStatus = queueDao.getById(item.id)?.statusEnum
+                                        if (latestStatus == DownloadStatus.PAUSED) {
+                                            queueDao.updateProgress(item.id, partFile.length(), totalBytes)
+                                            return ItemOutcome.NEXT_ITEM
+                                        } else if (latestStatus == null) {
+                                            partFile.delete()
+                                            return ItemOutcome.NEXT_ITEM
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+
                     in 500..599, 408, 429 -> {
-                        return@withContext Result.retry()
+                        queueDao.updateProgress(item.id, downloaded, totalBytes)
+                        return if (runAttemptCount < 3) {
+                            ItemOutcome.RETRY_WORKER
+                        } else {
+                            queueDao.updateStatus(
+                                item.id,
+                                DownloadStatus.FAILED.name,
+                                "Server busy (HTTP ${response.code}). Tap Resume to retry."
+                            )
+                            ItemOutcome.NEXT_ITEM
+                        }
                     }
+
                     else -> {
-                        return@withContext failWith(
-                            partFile = partFile,
-                            deletePart = true,
-                            message = "Download failed (HTTP ${response.code})"
+                        partFile.delete()
+                        queueDao.updateProgress(item.id, 0L, totalBytes)
+                        queueDao.updateStatus(
+                            item.id,
+                            DownloadStatus.FAILED.name,
+                            "Download failed (HTTP ${response.code})"
                         )
+                        return ItemOutcome.NEXT_ITEM
                     }
                 }
             }
 
+            // Final check before committing file in case paused/cancelled at the very end
+            val interruptBeforeCommit = handleInterruptIfNeeded(queueDao, item, partFile, partFile.length(), totalBytes)
+            if (interruptBeforeCommit != null) return interruptBeforeCommit
+
             val meta = GgufInspector.inspectFromFile(partFile)
             if (!meta.isValidGguf) {
-                return@withContext failWith(
-                    partFile = partFile,
-                    deletePart = true,
-                    message = "Downloaded file is not a valid GGUF binary."
+                partFile.delete()
+                queueDao.updateProgress(item.id, 0L, totalBytes)
+                queueDao.updateStatus(
+                    item.id,
+                    DownloadStatus.FAILED.name,
+                    "Downloaded file is not a valid GGUF binary."
                 )
+                return ItemOutcome.NEXT_ITEM
             }
 
             if (targetFile.exists()) targetFile.delete()
@@ -160,76 +213,119 @@ class GgufDownloadWorker(
                 partFile.delete()
             }
 
-            val db = KushDatabase.getInstance(applicationContext)
-            val prefsRepo = UserPreferencesRepository(applicationContext)
-            val prefs = prefsRepo.preferences.first()
-
-            val displayName = modelName.ifBlank {
-                meta.modelName.ifBlank { safeName.removeSuffix(".gguf") }
-            }
-            val resolvedArch = meta.architecture.takeIf { it != "unknown" } ?: archHint
-            val resolvedQuant = quantHint.ifBlank { meta.quantization }
-            val resolvedTag = modelTag.ifBlank {
-                "${displayName.lowercase().replace(Regex("[^a-z0-9._-]+"), "-")}:${resolvedQuant.lowercase()}"
-            }
-            val resolvedParams = paramHint.ifBlank { GgufInspector.inferParameterCountFromName(safeName) }
-            val resolvedTemplate = if (templateName != ChatTemplateType.AUTO.name) {
-                templateName
-            } else {
-                inferTemplate(safeName, resolvedArch).name
-            }
-
-            val existing = db.modelDao().getModelByUriOrPath(targetFile.absolutePath)
-            val entity = LocalModelEntity(
-                id = existing?.id ?: UUID.randomUUID().toString(),
-                name = displayName,
-                tag = resolvedTag,
-                sourceType = ModelSourceType.DOWNLOADED_FILE.name,
-                uriOrPath = targetFile.absolutePath,
-                sizeBytes = targetFile.length(),
-                architecture = resolvedArch,
-                quantization = resolvedQuant,
-                parameterLabel = resolvedParams,
-                chatTemplate = resolvedTemplate,
-                contextLength = meta.contextLength.coerceIn(512, 4096),
-                threads = prefs.defaultThreads
-            )
-            db.modelDao().upsertModel(entity)
-            prefsRepo.setActiveLocalModelId(entity.id)
-            prefsRepo.setUseRemoteOllama(false)
-
-            Result.success(
-                workDataOf(
-                    KEY_MODEL_ID to entity.id,
-                    KEY_MODEL_NAME to entity.name
-                )
-            )
+            val savedEntity = persistInstalledModel(db, item, safeName, targetFile, meta)
+            queueDao.markCompleted(item.id, targetFile.length(), savedEntity.id)
+            return ItemOutcome.NEXT_ITEM
         } catch (_: CancellationException) {
-            // Keep .part file if paused/stopped by OS so next attempt resumes cleanly
-            Result.failure(workDataOf(KEY_ERROR to "Download paused"))
+            val interrupt = handleInterruptIfNeeded(queueDao, item, partFile, partFile.length(), totalBytes)
+            return interrupt ?: ItemOutcome.RETRY_WORKER
         } catch (io: IOException) {
-            // Transient network drop: keep .part and let WorkManager retry with Range resume
-            if (runAttemptCount < 3) {
-                Result.retry()
+            val interrupt = handleInterruptIfNeeded(queueDao, item, partFile, partFile.length(), totalBytes)
+            if (interrupt != null) return interrupt
+            val savedSoFar = if (partFile.exists()) partFile.length() else 0L
+            queueDao.updateProgress(item.id, savedSoFar, totalBytes)
+            return if (isStopped) {
+                ItemOutcome.RETRY_WORKER
             } else {
-                failWith(
-                    partFile = partFile,
-                    deletePart = false,
-                    message = io.message ?: "Network interrupted (partial download saved for resume)"
+                queueDao.updateStatus(
+                    item.id,
+                    DownloadStatus.FAILED.name,
+                    io.message ?: "Network interrupted (partial file saved for resume)"
                 )
+                ItemOutcome.NEXT_ITEM
             }
         } catch (t: Throwable) {
-            failWith(
-                partFile = partFile,
-                deletePart = false,
-                message = t.message ?: "Download failed"
+            val interrupt = handleInterruptIfNeeded(queueDao, item, partFile, partFile.length(), totalBytes)
+            if (interrupt != null) return interrupt
+            val savedSoFar = if (partFile.exists()) partFile.length() else 0L
+            queueDao.updateProgress(item.id, savedSoFar, totalBytes)
+            queueDao.updateStatus(
+                item.id,
+                DownloadStatus.FAILED.name,
+                t.message ?: "Download failed"
             )
+            return ItemOutcome.NEXT_ITEM
+        } finally {
+            DownloadControl.unregisterCall(item.id)
         }
     }
 
-    private fun failWith(partFile: File, deletePart: Boolean, message: String): Result {
-        if (deletePart) partFile.delete()
-        return Result.failure(workDataOf(KEY_ERROR to message))
+    private suspend fun handleInterruptIfNeeded(
+        queueDao: DownloadQueueDao,
+        item: DownloadQueueEntity,
+        partFile: File,
+        bytesSoFar: Long,
+        totalBytes: Long
+    ): ItemOutcome? {
+        val signal = DownloadControl.consumeInterrupt(item.id)
+        if (signal == DownloadInterrupt.PAUSE) {
+            val actualBytes = if (partFile.exists()) partFile.length() else bytesSoFar
+            queueDao.updateProgress(item.id, actualBytes, totalBytes)
+            val row = queueDao.getById(item.id)
+            if (row != null && row.statusEnum != DownloadStatus.QUEUED) {
+                queueDao.updateStatus(item.id, DownloadStatus.PAUSED.name, errorMessage = null)
+            }
+            return ItemOutcome.NEXT_ITEM
+        }
+        if (signal == DownloadInterrupt.CANCEL) {
+            partFile.delete()
+            queueDao.deleteById(item.id)
+            return ItemOutcome.NEXT_ITEM
+        }
+        val currentRow = queueDao.getById(item.id) ?: run {
+            partFile.delete()
+            return ItemOutcome.NEXT_ITEM
+        }
+        if (currentRow.statusEnum == DownloadStatus.PAUSED) {
+            val actualBytes = if (partFile.exists()) partFile.length() else bytesSoFar
+            queueDao.updateProgress(item.id, actualBytes, totalBytes)
+            return ItemOutcome.NEXT_ITEM
+        }
+        return null
+    }
+
+    private suspend fun persistInstalledModel(
+        db: KushDatabase,
+        item: DownloadQueueEntity,
+        safeName: String,
+        targetFile: File,
+        meta: com.example.data.engine.GgufMetadata
+    ): LocalModelEntity {
+        val prefsRepo = UserPreferencesRepository(applicationContext)
+        val prefs = prefsRepo.preferences.first()
+
+        val displayName = item.modelName.ifBlank {
+            meta.modelName.ifBlank { safeName.removeSuffix(".gguf") }
+        }
+        val resolvedArch = meta.architecture.takeIf { it != "unknown" } ?: item.archHint
+        val resolvedQuant = item.quantHint.ifBlank { meta.quantization }
+        val resolvedTag = item.modelTag.ifBlank {
+            "${displayName.lowercase().replace(Regex("[^a-z0-9._-]+"), "-")}:${resolvedQuant.lowercase()}"
+        }
+        val resolvedParams = item.paramHint.ifBlank { GgufInspector.inferParameterCountFromName(safeName) }
+        val resolvedTemplate = if (item.templateName != ChatTemplateType.AUTO.name) {
+            item.templateName
+        } else {
+            inferTemplate(safeName, resolvedArch).name
+        }
+
+        val existing = db.modelDao().getModelByUriOrPath(targetFile.absolutePath)
+        val entity = LocalModelEntity(
+            id = existing?.id ?: UUID.randomUUID().toString(),
+            name = displayName,
+            tag = resolvedTag,
+            sourceType = ModelSourceType.DOWNLOADED_FILE.name,
+            uriOrPath = targetFile.absolutePath,
+            sizeBytes = targetFile.length(),
+            architecture = resolvedArch,
+            quantization = resolvedQuant,
+            parameterLabel = resolvedParams,
+            chatTemplate = resolvedTemplate,
+            contextLength = meta.contextLength.coerceIn(512, 4096),
+            threads = prefs.defaultThreads
+        )
+        db.modelDao().upsertModel(entity)
+        return entity
     }
 
     private fun parseTotalFromContentRange(header: String?): Long? {
@@ -250,40 +346,6 @@ class GgufDownloadWorker(
     }
 
     companion object {
-        const val UNIQUE_WORK_NAME = "kush_gguf_download"
-        const val KEY_MODEL_ID = "model_id"
-        const val KEY_MODEL_NAME = "model_name"
-        const val KEY_MODEL_TAG = "model_tag"
-        const val KEY_URL = "url"
-        const val KEY_FILE_NAME = "file_name"
-        const val KEY_ARCH_HINT = "arch_hint"
-        const val KEY_QUANT_HINT = "quant_hint"
-        const val KEY_PARAM_HINT = "param_hint"
-        const val KEY_TEMPLATE_NAME = "template_name"
-        const val KEY_BYTES_DOWNLOADED = "bytes_downloaded"
-        const val KEY_TOTAL_BYTES = "total_bytes"
-        const val KEY_ERROR = "error"
-
-        fun buildInputData(
-            modelId: String,
-            modelName: String,
-            modelTag: String,
-            url: String,
-            fileName: String,
-            archHint: String,
-            quantHint: String,
-            paramHint: String,
-            templateName: String
-        ): Data = workDataOf(
-            KEY_MODEL_ID to modelId,
-            KEY_MODEL_NAME to modelName,
-            KEY_MODEL_TAG to modelTag,
-            KEY_URL to url,
-            KEY_FILE_NAME to fileName,
-            KEY_ARCH_HINT to archHint,
-            KEY_QUANT_HINT to quantHint,
-            KEY_PARAM_HINT to paramHint,
-            KEY_TEMPLATE_NAME to templateName
-        )
+        const val UNIQUE_WORK_NAME = "kush_gguf_download_queue"
     }
 }

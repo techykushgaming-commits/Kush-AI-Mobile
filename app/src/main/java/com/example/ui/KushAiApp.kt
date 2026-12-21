@@ -65,6 +65,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.ui.components.SessionsDrawerSheet
 import com.example.ui.navigation.ChatRoute
 import com.example.ui.navigation.ModelfileRoute
 import com.example.ui.navigation.ModelsRoute
@@ -121,8 +122,14 @@ fun KushAiApp(viewModel: KushViewModel) {
     val sessions by viewModel.sessions.collectAsStateWithLifecycle()
     val activeSession by viewModel.activeSession.collectAsStateWithLifecycle()
     val messages by viewModel.messages.collectAsStateWithLifecycle()
+    val branchInfoMap by viewModel.branchInfoMap.collectAsStateWithLifecycle()
+    val contextUsage by viewModel.contextUsage.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
+    val benchmarkState by viewModel.benchmarkState.collectAsStateWithLifecycle()
     val engineLoadState by viewModel.engineLoadState.collectAsStateWithLifecycle()
-    val downloadState by viewModel.downloadState.collectAsStateWithLifecycle()
+    val downloadQueue by viewModel.downloadQueue.collectAsStateWithLifecycle()
+    val downloadSpeeds by viewModel.downloadSpeeds.collectAsStateWithLifecycle()
     val isGenerating by viewModel.isGenerating.collectAsStateWithLifecycle()
     val streamingContent by viewModel.streamingContent.collectAsStateWithLifecycle()
     val liveTokensPerSec by viewModel.liveTokensPerSec.collectAsStateWithLifecycle()
@@ -151,84 +158,30 @@ fun KushAiApp(viewModel: KushViewModel) {
         drawerState = drawerState,
         gesturesEnabled = currentDestination?.hasRoute<ChatRoute>() == true,
         drawerContent = {
-            ModalDrawerSheet {
-                Column(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .padding(16.dp)
-                ) {
-                    Text("Kush AI Sessions", style = MaterialTheme.typography.titleLarge)
-                    Text(
-                        text = "Offline local conversation history",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Button(
-                        onClick = {
-                            viewModel.createNewChat()
-                            scope.launch { drawerState.close() }
-                            navigateToTab(ChatRoute)
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("New Chat")
-                    }
-                    Spacer(modifier = Modifier.height(12.dp))
-                    HorizontalDivider()
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        contentPadding = PaddingValues(vertical = 4.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        items(sessions, key = { it.id }) { session ->
-                            val selected = session.id == activeSession?.id
-                            NavigationDrawerItem(
-                                selected = selected,
-                                onClick = {
-                                    viewModel.selectSession(session.id)
-                                    scope.launch { drawerState.close() }
-                                    navigateToTab(ChatRoute)
-                                },
-                                shape = RoundedCornerShape(14.dp),
-                                label = {
-                                    Column {
-                                        Text(
-                                            text = session.title,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            style = MaterialTheme.typography.titleSmall
-                                        )
-                                        Text(
-                                            text = session.modelDisplayName,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                },
-                                badge = {
-                                    IconButton(
-                                        onClick = { viewModel.deleteSession(session.id) },
-                                        modifier = Modifier.size(48.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.DeleteOutline,
-                                            contentDescription = "Delete chat session",
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-                            )
-                        }
-                    }
-                }
-            }
+            SessionsDrawerSheet(
+                sessions = sessions,
+                activeSession = activeSession,
+                searchQuery = searchQuery,
+                searchResults = searchResults,
+                onSearchQueryChange = viewModel::updateSearchQuery,
+                onNewChat = {
+                    viewModel.createNewChat()
+                    scope.launch { drawerState.close() }
+                    navigateToTab(ChatRoute)
+                },
+                onSelectSession = { sessionId ->
+                    viewModel.selectSession(sessionId)
+                    scope.launch { drawerState.close() }
+                    navigateToTab(ChatRoute)
+                },
+                onRenameSession = viewModel::renameSession,
+                onTogglePin = viewModel::togglePinSession,
+                onToggleArchive = viewModel::toggleArchiveSession,
+                onDeleteSession = viewModel::deleteSession,
+                onExportMarkdownUri = viewModel::exportActiveSessionMarkdown,
+                onExportBackupUri = viewModel::exportAllBackupJson,
+                onImportBackupUri = viewModel::importBackupJson
+            )
         }
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -310,13 +263,19 @@ fun KushAiApp(viewModel: KushViewModel) {
                                     preferences = preferences,
                                     engineLoadState = engineLoadState,
                                     messages = messages,
+                                    branchInfoMap = branchInfoMap,
+                                    contextUsage = contextUsage,
+                                    hardwareInfo = hardwareInfo,
                                     isGenerating = isGenerating,
                                     streamingContent = streamingContent,
                                     liveTokensPerSec = liveTokensPerSec,
                                     liveTokenCount = liveTokenCount,
                                     selectedImageUri = selectedImageUri,
                                     onSelectImageUri = viewModel::selectImageUri,
-                                    onOpenDrawer = { scope.launch { drawerState.open() } },
+                                    onOpenDrawer = {
+                                        viewModel.refreshHardwareInfo()
+                                        scope.launch { drawerState.open() }
+                                    },
                                     onNewChat = viewModel::createNewChat,
                                     onClearChat = viewModel::clearCurrentChat,
                                     onSelectLocalModel = viewModel::loadLocalModel,
@@ -325,6 +284,9 @@ fun KushAiApp(viewModel: KushViewModel) {
                                     onSendMessage = viewModel::sendMessage,
                                     onStopGeneration = viewModel::stopGeneration,
                                     onRegenerate = viewModel::regenerateLastResponse,
+                                    onContinue = viewModel::continueLastResponse,
+                                    onSwitchBranch = viewModel::switchBranch,
+                                    onEditMessage = viewModel::editUserMessage,
                                     onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
                                 )
                             }
@@ -334,7 +296,9 @@ fun KushAiApp(viewModel: KushViewModel) {
                                     models = models,
                                     activeLocalModel = activeModel,
                                     engineLoadState = engineLoadState,
-                                    downloadState = downloadState,
+                                    downloadQueue = downloadQueue,
+                                    downloadSpeeds = downloadSpeeds,
+                                    benchmarkState = benchmarkState,
                                     hardwareInfo = hardwareInfo,
                                     preferences = preferences,
                                     ollamaState = ollamaState,
@@ -343,9 +307,17 @@ fun KushAiApp(viewModel: KushViewModel) {
                                     onDetachMmproj = viewModel::detachMmproj,
                                     onPullCurated = viewModel::pullCuratedModel,
                                     onPullCustomUrl = viewModel::pullCustomGgufUrl,
-                                    onCancelDownload = viewModel::cancelDownload,
+                                    onPauseDownload = viewModel::pauseDownload,
+                                    onResumeDownload = viewModel::resumeDownload,
+                                    onPauseAllDownloads = viewModel::pauseAllDownloads,
+                                    onResumeAllDownloads = viewModel::resumeAllDownloads,
+                                    onCancelDownload = viewModel::cancelDownloadItem,
+                                    onMoveDownloadUp = viewModel::moveDownloadUp,
+                                    onMoveDownloadDown = viewModel::moveDownloadDown,
+                                    onClearCompletedDownloads = viewModel::clearCompletedDownloads,
                                     onLoadModel = viewModel::loadLocalModel,
                                     onUnloadModel = viewModel::unloadLocalModel,
+                                    onBenchmarkModel = viewModel::runBenchmark,
                                     onDeleteModel = viewModel::deleteLocalModel,
                                     onEditModelfile = { model ->
                                         viewModel.loadLocalModel(model)
@@ -362,11 +334,15 @@ fun KushAiApp(viewModel: KushViewModel) {
                                 ModelfileScreen(
                                     activeModel = activeModel,
                                     preferences = preferences,
+                                    hardwareInfo = hardwareInfo,
                                     onSaveModelConfig = viewModel::updateModelConfig,
                                     onNavigateToModels = { navigateToTab(ModelsRoute) },
                                     onSetThemeMode = viewModel::setThemeMode,
                                     onSetDefaultThreads = viewModel::setDefaultThreads,
-                                    onSetMemoryTurnLimit = viewModel::setMemoryTurnLimit
+                                    onSetMemoryTurnLimit = viewModel::setMemoryTurnLimit,
+                                    onSetKvCachePersistence = viewModel::setKvCachePersistence,
+                                    onSetLowPowerMode = viewModel::setLowPowerMode,
+                                    onSetAutoThrottleThermal = viewModel::setAutoThrottleThermal
                                 )
                             }
                         }

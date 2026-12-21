@@ -38,17 +38,26 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.data.download.CuratedGgufModel
 import com.example.data.download.CuratedModelRegistry
-import com.example.data.download.DownloadState
 import com.example.data.engine.EngineLoadState
+import com.example.data.local.DownloadQueueEntity
+import com.example.data.local.DownloadStatus
 import com.example.data.local.LocalModelEntity
 import com.example.data.preferences.UserPreferences
 import com.example.ui.components.CuratedModelCard
 import com.example.ui.components.CustomUrlPullCard
-import com.example.ui.components.DownloadProgressCard
+import com.example.ui.components.DownloadQueueCard
 import com.example.ui.components.EmptyModelVaultCard
 import com.example.ui.components.InstalledModelCard
 import com.example.ui.components.OllamaLanBridgeCard
-import com.example.ui.viewmodel.DeviceHardwareInfo
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.foundation.layout.Row
+import androidx.compose.ui.Alignment
+import com.example.data.telemetry.DeviceHardwareInfo
+import com.example.data.telemetry.DeviceTelemetry
+import com.example.ui.viewmodel.BenchmarkState
 import com.example.ui.viewmodel.OllamaConnectionState
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -57,7 +66,9 @@ fun ModelsScreen(
     models: List<LocalModelEntity>,
     activeLocalModel: LocalModelEntity?,
     engineLoadState: EngineLoadState,
-    downloadState: DownloadState,
+    downloadQueue: List<DownloadQueueEntity>,
+    downloadSpeeds: Map<String, Long>,
+    benchmarkState: BenchmarkState,
     hardwareInfo: DeviceHardwareInfo,
     preferences: UserPreferences,
     ollamaState: OllamaConnectionState,
@@ -66,9 +77,17 @@ fun ModelsScreen(
     onDetachMmproj: (LocalModelEntity) -> Unit,
     onPullCurated: (CuratedGgufModel) -> Unit,
     onPullCustomUrl: (String) -> Unit,
-    onCancelDownload: () -> Unit,
+    onPauseDownload: (String) -> Unit,
+    onResumeDownload: (String) -> Unit,
+    onPauseAllDownloads: () -> Unit,
+    onResumeAllDownloads: () -> Unit,
+    onCancelDownload: (String) -> Unit,
+    onMoveDownloadUp: (String) -> Unit,
+    onMoveDownloadDown: (String) -> Unit,
+    onClearCompletedDownloads: () -> Unit,
     onLoadModel: (LocalModelEntity) -> Unit,
     onUnloadModel: () -> Unit,
+    onBenchmarkModel: (LocalModelEntity) -> Unit,
     onDeleteModel: (LocalModelEntity) -> Unit,
     onEditModelfile: (LocalModelEntity) -> Unit,
     onOpenChat: () -> Unit,
@@ -110,9 +129,13 @@ fun ModelsScreen(
                 Column {
                     Text("Models Hub", style = MaterialTheme.typography.titleLarge)
                     Text(
-                        text = "${hardwareInfo.availableRamMb} MB free / ${hardwareInfo.totalRamMb} MB RAM • ${hardwareInfo.cpuCores} cores (${hardwareInfo.arch})",
+                        text = buildString {
+                            append("${hardwareInfo.availableRamMb} MB RAM free")
+                            if (hardwareInfo.freeStorageMb > 0L) append(" • ${hardwareInfo.freeStorageMb} MB disk")
+                            if (hardwareInfo.batteryTempC > 0f) append(" • ${hardwareInfo.batteryTempC}°C")
+                        },
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
+                        color = if (hardwareInfo.isHot) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                     )
                 }
             },
@@ -143,12 +166,29 @@ fun ModelsScreen(
                     .fillMaxWidth()
                     .widthIn(max = 760.dp)
             ) {
-            if (downloadState is DownloadState.Downloading) {
-                item(key = "download_progress") {
-                    DownloadProgressCard(
-                        downloadState = downloadState,
-                        onCancelDownload = onCancelDownload
+            val hasActiveQueue = downloadQueue.any {
+                it.statusEnum == DownloadStatus.DOWNLOADING || it.statusEnum == DownloadStatus.QUEUED
+            }
+            if (downloadQueue.isNotEmpty()) {
+                item(key = "download_queue") {
+                    DownloadQueueCard(
+                        queue = downloadQueue,
+                        speedsById = downloadSpeeds,
+                        onPause = onPauseDownload,
+                        onResume = onResumeDownload,
+                        onPauseAll = onPauseAllDownloads,
+                        onResumeAll = onResumeAllDownloads,
+                        onCancel = onCancelDownload,
+                        onMoveUp = onMoveDownloadUp,
+                        onMoveDown = onMoveDownloadDown,
+                        onClearCompleted = onClearCompletedDownloads
                     )
+                }
+            }
+
+            if (benchmarkState !is BenchmarkState.Idle) {
+                item(key = "benchmark_status") {
+                    BenchmarkStatusCard(benchmarkState)
                 }
             }
 
@@ -172,17 +212,22 @@ fun ModelsScreen(
                         engineLoadState.modelName == model.name
                     val isSelected = activeLocalModel?.id == model.id && !preferences.useRemoteOllama
 
+                    val compat = remember(model.sizeBytes, model.contextLength, hardwareInfo.availableRamMb, hardwareInfo.freeStorageMb) {
+                        DeviceTelemetry.estimateCompatibility(model.sizeBytes, model.contextLength, hardwareInfo.availableRamMb, hardwareInfo.freeStorageMb)
+                    }
                     InstalledModelCard(
                         model = model,
                         isLoaded = isLoaded,
                         isLoading = isLoadingThis,
                         isSelected = isSelected,
+                        compatibility = compat,
                         onLoadAndChat = {
                             onSwitchToLocal()
                             onLoadModel(model)
                             onOpenChat()
                         },
                         onUnload = onUnloadModel,
+                        onBenchmark = { onBenchmarkModel(model) },
                         onEditModelfile = { onEditModelfile(model) },
                         onAttachMmproj = {
                             pendingMmprojModel = model
@@ -205,11 +250,19 @@ fun ModelsScreen(
 
             items(CuratedModelRegistry.models, key = { it.id }) { curated ->
                 val alreadyInstalled = models.any { it.tag == curated.tag }
+                val queueEntry = downloadQueue.firstOrNull { it.id == curated.id }
+                val compat = remember(curated.sizeEstimate, hardwareInfo.availableRamMb, hardwareInfo.freeStorageMb) {
+                    DeviceTelemetry.estimateDownloadCompatibility(curated.sizeEstimate, hardwareInfo.availableRamMb, hardwareInfo.freeStorageMb)
+                }
                 CuratedModelCard(
                     model = curated,
                     isInstalled = alreadyInstalled,
-                    isDownloading = downloadState is DownloadState.Downloading,
-                    onPull = { onPullCurated(curated) }
+                    queueStatus = queueEntry?.statusEnum,
+                    hasActiveQueue = hasActiveQueue,
+                    compatibility = compat,
+                    onPull = { onPullCurated(curated) },
+                    onPause = { queueEntry?.let { onPauseDownload(it.id) } },
+                    onResume = { queueEntry?.let { onResumeDownload(it.id) } }
                 )
             }
 
@@ -217,8 +270,13 @@ fun ModelsScreen(
                 CustomUrlPullCard(
                     customUrl = customUrl,
                     onCustomUrlChange = { customUrl = it },
-                    isDownloading = downloadState is DownloadState.Downloading,
-                    onPullCustomUrl = onPullCustomUrl
+                    hasActiveQueue = hasActiveQueue,
+                    onPullCustomUrl = { url ->
+                        onPullCustomUrl(url)
+                        if (url.trim().startsWith("http://") || url.trim().startsWith("https://")) {
+                            customUrl = ""
+                        }
+                    }
                 )
             }
 
@@ -235,6 +293,41 @@ fun ModelsScreen(
                 )
             }
         }
+        }
+    }
+}
+
+@Composable
+private fun BenchmarkStatusCard(state: BenchmarkState) {
+    Card(
+        shape = androidx.compose.foundation.shape.RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+        modifier = Modifier.fillMaxWidth().testTag("benchmark_status_card")
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            when (state) {
+                is BenchmarkState.Running -> {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Text("Benchmarking ${state.modelName}...", style = MaterialTheme.typography.titleSmall)
+                    }
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                is BenchmarkState.Completed -> {
+                    val r = state.result
+                    val tps = String.format(java.util.Locale.US, "%.1f", r.tokensPerSec)
+                    Text("Benchmark: ${r.modelName}", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        text = "$tps tok/s gen • TTFT ${r.ttftMs} ms • ${r.tokensGenerated} tok • ${r.threads} threads",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                }
+                is BenchmarkState.Failed -> {
+                    Text("Benchmark failed: ${state.message}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+                BenchmarkState.Idle -> Unit
+            }
         }
     }
 }
