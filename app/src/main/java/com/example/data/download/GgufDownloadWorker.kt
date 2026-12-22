@@ -213,8 +213,14 @@ class GgufDownloadWorker(
                 partFile.delete()
             }
 
-            val savedEntity = persistInstalledModel(db, item, safeName, targetFile, meta)
-            queueDao.markCompleted(item.id, targetFile.length(), savedEntity.id)
+            if (item.modelTag.startsWith(MMPROJ_TAG_PREFIX)) {
+                val parentKey = item.modelTag.removePrefix(MMPROJ_TAG_PREFIX)
+                attachProjectionIfInstalled(db, parentKey, targetFile)
+                queueDao.markCompleted(item.id, targetFile.length(), parentKey)
+            } else {
+                val savedEntity = persistInstalledModel(db, item, safeName, targetFile, meta)
+                queueDao.markCompleted(item.id, targetFile.length(), savedEntity.id)
+            }
             return ItemOutcome.NEXT_ITEM
         } catch (_: CancellationException) {
             val interrupt = handleInterruptIfNeeded(queueDao, item, partFile, partFile.length(), totalBytes)
@@ -293,23 +299,29 @@ class GgufDownloadWorker(
     ): LocalModelEntity {
         val prefsRepo = UserPreferencesRepository(applicationContext)
         val prefs = prefsRepo.preferences.first()
+        val overrides = prefs.modelAdvancedSettings[item.id]
 
-        val displayName = item.modelName.ifBlank {
-            meta.modelName.ifBlank { safeName.removeSuffix(".gguf") }
-        }
+        val displayName = overrides?.displayName?.trim()?.ifBlank { "" }.orEmpty()
+            .ifBlank { item.modelName }
+            .ifBlank { meta.modelName.ifBlank { safeName.removeSuffix(".gguf") } }
         val resolvedArch = meta.architecture.takeIf { it != "unknown" } ?: item.archHint
         val resolvedQuant = item.quantHint.ifBlank { meta.quantization }
         val resolvedTag = item.modelTag.ifBlank {
             "${displayName.lowercase().replace(Regex("[^a-z0-9._-]+"), "-")}:${resolvedQuant.lowercase()}"
         }
         val resolvedParams = item.paramHint.ifBlank { GgufInspector.inferParameterCountFromName(safeName) }
-        val resolvedTemplate = if (item.templateName != ChatTemplateType.AUTO.name) {
-            item.templateName
-        } else {
-            inferTemplate(safeName, resolvedArch).name
-        }
+        val resolvedTemplate = overrides?.chatTemplate?.takeIf { it.isNotBlank() && it != ChatTemplateType.AUTO.name }
+            ?: if (item.templateName != ChatTemplateType.AUTO.name) {
+                item.templateName
+            } else {
+                inferTemplate(safeName, resolvedArch).name
+            }
+        val resolvedSystemPrompt = overrides?.systemPrompt?.trim()?.ifBlank { null }
+            ?: LocalModelEntity.DEFAULT_SYSTEM_PROMPT
 
         val existing = db.modelDao().getModelByUriOrPath(targetFile.absolutePath)
+        val existingMmproj = existing?.mmprojUriOrPath
+            ?: findDownloadedProjectionPath(overrides?.selectedMmprojFileName)
         val entity = LocalModelEntity(
             id = existing?.id ?: UUID.randomUUID().toString(),
             name = displayName,
@@ -321,11 +333,36 @@ class GgufDownloadWorker(
             quantization = resolvedQuant,
             parameterLabel = resolvedParams,
             chatTemplate = resolvedTemplate,
+            systemPrompt = resolvedSystemPrompt,
             contextLength = meta.contextLength.coerceIn(512, 4096),
-            threads = prefs.defaultThreads
+            threads = prefs.defaultThreads,
+            mmprojUriOrPath = existingMmproj
         )
         db.modelDao().upsertModel(entity)
+        if (overrides != null) {
+            prefsRepo.copyModelAdvancedSettings(item.id, entity.id)
+        }
         return entity
+    }
+
+    private suspend fun attachProjectionIfInstalled(db: KushDatabase, parentKey: String, mmprojFile: File) {
+        val curated = CuratedModelRegistry.models.firstOrNull { it.id == parentKey }
+        val allModels = db.modelDao().getModelById(parentKey)
+            ?: curated?.let { c ->
+                // Look up by curated tag if already downloaded
+                db.modelDao().getModelByUriOrPath(
+                    File(File(applicationContext.filesDir, "models"), DownloadControl.sanitizeGgufFileName(c.fileName)).absolutePath
+                )
+            }
+        if (allModels != null) {
+            db.modelDao().updateModel(allModels.copy(mmprojUriOrPath = mmprojFile.absolutePath))
+        }
+    }
+
+    private fun findDownloadedProjectionPath(fileName: String?): String? {
+        if (fileName.isNullOrBlank()) return null
+        val file = File(File(applicationContext.filesDir, "models"), DownloadControl.sanitizeGgufFileName(fileName))
+        return file.takeIf { it.exists() && it.length() > 0L }?.absolutePath
     }
 
     private fun parseTotalFromContentRange(header: String?): Long? {
@@ -347,5 +384,6 @@ class GgufDownloadWorker(
 
     companion object {
         const val UNIQUE_WORK_NAME = "kush_gguf_download_queue"
+        const val MMPROJ_TAG_PREFIX = "mmproj-for:"
     }
 }

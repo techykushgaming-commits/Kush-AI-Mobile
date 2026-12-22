@@ -11,12 +11,19 @@ import com.example.data.local.ChatTemplateType
 import com.example.data.local.DownloadQueueDao
 import com.example.data.local.DownloadQueueEntity
 import com.example.data.local.DownloadStatus
+import com.example.data.preferences.ModelAdvancedSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.TimeUnit
+
+data class ProjectionModelOption(
+    val fileName: String,
+    val sizeLabel: String,
+    val downloadUrl: String
+)
 
 data class CuratedGgufModel(
     val id: String,
@@ -29,8 +36,23 @@ data class CuratedGgufModel(
     val chatTemplate: ChatTemplateType,
     val description: String,
     val downloadUrl: String,
-    val fileName: String
-)
+    val fileName: String,
+    val author: String = "",
+    val huggingFaceUrl: String = "",
+    val projectionModels: List<ProjectionModelOption> = emptyList()
+) {
+    val supportsVision: Boolean get() = projectionModels.isNotEmpty()
+    val resolvedAuthor: String
+        get() = author.ifBlank {
+            downloadUrl.substringAfter("huggingface.co/", "").substringBefore('/').ifBlank { "Community" }
+        }
+    val resolvedHuggingFaceUrl: String
+        get() = huggingFaceUrl.ifBlank {
+            if (downloadUrl.contains("huggingface.co/")) {
+                downloadUrl.substringBefore("/resolve/")
+            } else ""
+        }
+}
 
 object CuratedModelRegistry {
     val models: List<CuratedGgufModel> = listOf(
@@ -98,6 +120,28 @@ object CuratedModelRegistry {
             description = "High-capability compact model for coding, summaries, and Q&A.",
             downloadUrl = "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
             fileName = "qwen2.5-1.5b-instruct-q4_k_m.gguf"
+        ),
+        CuratedGgufModel(
+            id = "smolvlm-500m-q8",
+            name = "SmolVLM 500M",
+            tag = "smolvlm:500m-q8_0",
+            parameterLabel = "500M",
+            quantization = "Q8_0",
+            sizeEstimate = "~436 MB",
+            architecture = "llama",
+            chatTemplate = ChatTemplateType.CHATML,
+            description = "Vision capabilities.",
+            downloadUrl = "https://huggingface.co/ggml-org/SmolVLM-500M-Instruct-GGUF/resolve/main/SmolVLM-500M-Instruct-Q8_0.gguf",
+            fileName = "SmolVLM-500M-Instruct-Q8_0.gguf",
+            author = "ggml-org",
+            huggingFaceUrl = "https://huggingface.co/ggml-org/SmolVLM-500M-Instruct-GGUF",
+            projectionModels = listOf(
+                ProjectionModelOption(
+                    fileName = "mmproj-SmolVLM-500M-Instruct-f16.gguf",
+                    sizeLabel = "199 MB",
+                    downloadUrl = "https://huggingface.co/ggml-org/SmolVLM-500M-Instruct-GGUF/resolve/main/mmproj-SmolVLM-500M-Instruct-f16.gguf"
+                )
+            )
         )
     )
 }
@@ -117,18 +161,48 @@ class ModelDownloadManager(
         }
     }
 
-    suspend fun enqueueCuratedDownload(curated: CuratedGgufModel): Result<String> =
-        enqueueOrResume(
+    suspend fun enqueueCuratedDownload(
+        curated: CuratedGgufModel,
+        settings: ModelAdvancedSettings? = null
+    ): Result<String> {
+        val displayName = settings?.displayName?.trim()?.ifBlank { curated.name } ?: curated.name
+        val templateName = settings?.chatTemplate?.takeIf { it.isNotBlank() } ?: curated.chatTemplate.name
+        val mainRes = enqueueOrResume(
             id = curated.id,
-            modelName = curated.name,
+            modelName = displayName,
             modelTag = curated.tag,
             url = curated.downloadUrl,
             fileName = curated.fileName,
             archHint = curated.architecture,
             quantHint = curated.quantization,
             paramHint = curated.parameterLabel,
-            templateName = curated.chatTemplate.name
+            templateName = templateName
         )
+        val shouldQueueVision = (settings?.visionEnabled == true || settings?.selectedMmprojFileName != null) &&
+            curated.projectionModels.isNotEmpty()
+        if (mainRes.isSuccess && shouldQueueVision) {
+            val proj = curated.projectionModels.firstOrNull { it.fileName == settings?.selectedMmprojFileName }
+                ?: curated.projectionModels.first()
+            enqueueProjectionDownload(curated.id, displayName, proj)
+        }
+        return mainRes
+    }
+
+    suspend fun enqueueProjectionDownload(
+        parentModelId: String,
+        parentModelName: String,
+        option: ProjectionModelOption
+    ): Result<String> = enqueueOrResume(
+        id = "mmproj-${parentModelId}-${option.fileName.lowercase().hashCode()}",
+        modelName = "${option.fileName.removeSuffix(".gguf")} ($parentModelName)",
+        modelTag = "${GgufDownloadWorker.MMPROJ_TAG_PREFIX}$parentModelId",
+        url = option.downloadUrl,
+        fileName = option.fileName,
+        archHint = "mmproj",
+        quantHint = "F16",
+        paramHint = "",
+        templateName = ChatTemplateType.AUTO.name
+    )
 
     suspend fun enqueueCustomUrlDownload(url: String): Result<String> {
         val cleanUrl = url.trim()

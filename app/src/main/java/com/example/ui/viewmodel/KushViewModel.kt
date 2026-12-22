@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.download.CuratedGgufModel
+import com.example.data.download.ProjectionModelOption
 import com.example.data.engine.BenchmarkResult
 import com.example.data.engine.EngineLoadState
 import com.example.data.local.ChatMessageEntity
@@ -13,6 +14,7 @@ import com.example.data.local.DownloadQueueEntity
 import com.example.data.local.DownloadStatus
 import com.example.data.local.LocalModelEntity
 import com.example.data.local.MessageRole
+import com.example.data.preferences.ModelAdvancedSettings
 import com.example.data.preferences.ThemeMode
 import com.example.data.preferences.UserPreferences
 import com.example.data.repository.KushRepository
@@ -199,9 +201,62 @@ class KushViewModel(application: Application) : AndroidViewModel(application) {
 
     fun pullCuratedModel(curated: CuratedGgufModel) {
         viewModelScope.launch {
-            repository.enqueueCuratedDownload(curated)
+            val saved = preferences.value.modelAdvancedSettings[curated.id] ?: ModelAdvancedSettings(
+                chatTemplate = curated.chatTemplate.name,
+                visionEnabled = curated.supportsVision,
+                selectedMmprojFileName = curated.projectionModels.firstOrNull()?.fileName
+            )
+            repository.enqueueCuratedDownload(curated, saved)
                 .onSuccess { msg -> _events.emit(msg) }
                 .onFailure { err -> _events.emit(err.message ?: "Failed to queue download") }
+        }
+    }
+
+    fun pullProjectionModel(curated: CuratedGgufModel, option: ProjectionModelOption) {
+        viewModelScope.launch {
+            val displayName = preferences.value.modelAdvancedSettings[curated.id]?.displayName
+                ?.ifBlank { curated.name } ?: curated.name
+            repository.enqueueProjectionDownload(curated.id, displayName, option)
+                .onSuccess { msg -> _events.emit(msg) }
+                .onFailure { err -> _events.emit(err.message ?: "Failed to queue projection model") }
+        }
+    }
+
+    fun hideCuratedModel(modelId: String) {
+        viewModelScope.launch {
+            repository.cancelDownloadItem(modelId)
+            repository.hideCuratedModel(modelId)
+            _events.emit("Model removed from list")
+        }
+    }
+
+    fun restoreHiddenCuratedModels() {
+        viewModelScope.launch {
+            repository.restoreHiddenCuratedModels()
+            _events.emit("Restored starter models")
+        }
+    }
+
+    fun saveModelAdvancedSettings(modelKey: String, settings: ModelAdvancedSettings) {
+        viewModelScope.launch {
+            repository.saveModelAdvancedSettings(modelKey, settings)
+            // Also keep matching installed model record in sync if already downloaded
+            val curated = com.example.data.download.CuratedModelRegistry.models.firstOrNull { it.id == modelKey }
+            if (curated != null) {
+                models.value.firstOrNull { it.tag == curated.tag }?.let { installed ->
+                    val updatedName = settings.displayName.trim().ifBlank { installed.name }
+                    val updatedPrompt = settings.systemPrompt.trim().ifBlank { installed.systemPrompt }
+                    val updatedTemplate = settings.chatTemplate.ifBlank { installed.chatTemplate }
+                    repository.saveModelAdvancedSettings(installed.id, settings)
+                    repository.updateModelConfig(
+                        installed.copy(
+                            name = updatedName,
+                            systemPrompt = updatedPrompt,
+                            chatTemplate = updatedTemplate
+                        )
+                    )
+                }
+            }
         }
     }
 

@@ -156,4 +156,58 @@ class KushFeaturesUnitTest {
         )
         assertNull(com.example.data.download.DownloadControl.consumeInterrupt("test-id"))
     }
+
+    @Test
+    fun modelAdvancedSettingsCodec_roundTripsAllFields() {
+        val original = mapOf(
+            "smolvlm-500m-q8" to com.example.data.preferences.ModelAdvancedSettings(
+                displayName = "My Vision Model",
+                addBos = true,
+                addEos = true,
+                addGenerationPrompt = false,
+                systemPrompt = "Describe images briefly.",
+                chatTemplate = com.example.data.local.ChatTemplateType.CHATML.name,
+                stopWords = listOf("<|stop|>", "END"),
+                visionEnabled = true,
+                selectedMmprojFileName = "mmproj-SmolVLM-500M-Instruct-f16.gguf"
+            )
+        )
+        val encoded = com.example.data.preferences.ModelAdvancedSettingsCodec.encodeMap(original)
+        val decoded = com.example.data.preferences.ModelAdvancedSettingsCodec.decodeMap(encoded)
+        assertEquals(original, decoded)
+        assertTrue(com.example.data.preferences.ModelAdvancedSettingsCodec.decodeMap("not-json").isEmpty())
+    }
+
+    @Test
+    fun promptFormatter_appliesBosEosAndGenerationPromptFlags() {
+        val history = listOf(
+            ChatMessageEntity("u1", "s1", MessageRole.USER.name, "Hello")
+        )
+        val formatted = com.example.data.engine.PromptFormatter.formatFallbackPrompt(
+            templateType = com.example.data.local.ChatTemplateType.GEMMA,
+            architecture = "gemma",
+            systemPrompt = "Be concise.",
+            history = history,
+            addGenerationPrompt = false,
+            addBos = true,
+            addEos = true
+        )
+        assertTrue(formatted.startsWith("<bos>"))
+        assertTrue(formatted.endsWith("<eos>"))
+        assertTrue(!formatted.contains("<start_of_turn>model\n"))
+    }
+
+    @Test
+    fun curatedModelRegistry_exposesVisionAndHuggingFaceMetadata() {
+        val models = com.example.data.download.CuratedModelRegistry.models
+        assertTrue(models.isNotEmpty())
+        models.forEach { model ->
+            assertTrue(model.resolvedAuthor.isNotBlank())
+            assertTrue(model.resolvedHuggingFaceUrl.startsWith("https://huggingface.co/"))
+        }
+        val visionModel = models.firstOrNull { it.supportsVision }
+        assertNotNull(visionModel)
+        assertTrue(visionModel!!.projectionModels.isNotEmpty())
+        assertTrue(visionModel.projectionModels.first().downloadUrl.startsWith("https://huggingface.co/"))
+    }
 }

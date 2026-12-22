@@ -7,6 +7,7 @@ import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ChatTemplateType
 import com.example.data.local.LocalModelEntity
 import com.example.data.local.ModelSourceType
+import com.example.data.preferences.ModelAdvancedSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -157,7 +158,8 @@ class LocalLlamaEngine(
         pastPromptLimit: Int,
         imageUris: List<Uri> = emptyList(),
         kvCacheFile: File? = null,
-        threadOverride: Int? = null
+        threadOverride: Int? = null,
+        advancedSettings: ModelAdvancedSettings? = null
     ): Flow<GenerationChunk> = channelFlow {
         if (imageUris.isNotEmpty() && model.mmprojUriOrPath.isNullOrBlank()) {
             send(GenerationChunk.Failed("Attach a vision mmproj.gguf to this model before sending images."))
@@ -200,8 +202,16 @@ class LocalLlamaEngine(
                     contextLength = model.contextLength,
                     maxPredictTokens = model.maxTokens
                 )
-                val formattedPrompt = buildPrompt(ctxId, templateType, model.architecture, systemPrompt, trimmedHistory)
-                val stopWords = PromptFormatter.defaultStopTokens(templateType, model.architecture)
+                val formattedPrompt = buildPrompt(
+                    ctxId = ctxId,
+                    templateType = templateType,
+                    architecture = model.architecture,
+                    systemPrompt = systemPrompt,
+                    history = trimmedHistory,
+                    advancedSettings = advancedSettings
+                )
+                val customStops = advancedSettings?.stopWords?.filter { it.isNotBlank() }.orEmpty()
+                val stopWords = (PromptFormatter.defaultStopTokens(templateType, model.architecture) + customStops).distinct()
 
                 val effectiveThreads = (threadOverride ?: model.threads).coerceIn(1, 12)
                 val sessionKey = kvCacheFile?.absolutePath
@@ -363,9 +373,13 @@ class LocalLlamaEngine(
         templateType: ChatTemplateType,
         architecture: String,
         systemPrompt: String,
-        history: List<ChatMessageEntity>
+        history: List<ChatMessageEntity>,
+        advancedSettings: ModelAdvancedSettings? = null
     ): String {
-        if (templateType == ChatTemplateType.AUTO) {
+        val addGen = advancedSettings?.addGenerationPrompt ?: true
+        val addBos = advancedSettings?.addBos ?: false
+        val addEos = advancedSettings?.addEos ?: false
+        if (templateType == ChatTemplateType.AUTO && addGen && !addBos && !addEos) {
             val formattedByGguf = runCatching {
                 val messages = PromptFormatter.buildOpenAiMessages(systemPrompt, history)
                 llama.getFormattedChat(ctxId, messages, "").firstOrNull()
@@ -375,7 +389,15 @@ class LocalLlamaEngine(
                 return formattedByGguf
             }
         }
-        return PromptFormatter.formatFallbackPrompt(templateType, architecture, systemPrompt, history)
+        return PromptFormatter.formatFallbackPrompt(
+            templateType = templateType,
+            architecture = architecture,
+            systemPrompt = systemPrompt,
+            history = history,
+            addGenerationPrompt = addGen,
+            addBos = addBos,
+            addEos = addEos
+        )
     }
 
     private fun cleanStopArtifacts(text: String, stopWords: List<String>): String {

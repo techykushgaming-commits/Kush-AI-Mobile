@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -30,7 +31,9 @@ data class UserPreferences(
     val memoryTurnLimit: Int = 2, // -1 = Auto-fit to context, 0 = Current prompt only, >0 = Past prompt limit
     val kvCachePersistence: Boolean = true,
     val lowPowerMode: Boolean = false,
-    val autoThrottleThermal: Boolean = true
+    val autoThrottleThermal: Boolean = true,
+    val hiddenCuratedModelIds: Set<String> = emptySet(),
+    val modelAdvancedSettings: Map<String, ModelAdvancedSettings> = emptyMap()
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -46,6 +49,8 @@ class UserPreferencesRepository(private val context: Context) {
         val KV_CACHE_PERSISTENCE = booleanPreferencesKey("kv_cache_persistence")
         val LOW_POWER_MODE = booleanPreferencesKey("low_power_mode")
         val AUTO_THROTTLE_THERMAL = booleanPreferencesKey("auto_throttle_thermal")
+        val HIDDEN_CURATED_MODEL_IDS = stringSetPreferencesKey("hidden_curated_model_ids")
+        val MODEL_ADVANCED_SETTINGS_JSON = stringPreferencesKey("model_advanced_settings_json")
     }
 
     val preferences: Flow<UserPreferences> = context.dataStore.data.map { prefs ->
@@ -63,7 +68,9 @@ class UserPreferencesRepository(private val context: Context) {
             memoryTurnLimit = prefs[Keys.MEMORY_TURN_LIMIT] ?: 2,
             kvCachePersistence = prefs[Keys.KV_CACHE_PERSISTENCE] ?: true,
             lowPowerMode = prefs[Keys.LOW_POWER_MODE] ?: false,
-            autoThrottleThermal = prefs[Keys.AUTO_THROTTLE_THERMAL] ?: true
+            autoThrottleThermal = prefs[Keys.AUTO_THROTTLE_THERMAL] ?: true,
+            hiddenCuratedModelIds = prefs[Keys.HIDDEN_CURATED_MODEL_IDS] ?: emptySet(),
+            modelAdvancedSettings = ModelAdvancedSettingsCodec.decodeMap(prefs[Keys.MODEL_ADVANCED_SETTINGS_JSON])
         )
     }
 
@@ -137,6 +144,37 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun setAutoThrottleThermal(enabled: Boolean) {
         context.dataStore.edit { prefs ->
             prefs[Keys.AUTO_THROTTLE_THERMAL] = enabled
+        }
+    }
+
+    suspend fun hideCuratedModel(modelId: String) {
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.HIDDEN_CURATED_MODEL_IDS] ?: emptySet()
+            prefs[Keys.HIDDEN_CURATED_MODEL_IDS] = current + modelId
+        }
+    }
+
+    suspend fun restoreHiddenCuratedModels() {
+        context.dataStore.edit { prefs ->
+            prefs.remove(Keys.HIDDEN_CURATED_MODEL_IDS)
+        }
+    }
+
+    suspend fun saveModelAdvancedSettings(modelKey: String, settings: ModelAdvancedSettings) {
+        context.dataStore.edit { prefs ->
+            val current = ModelAdvancedSettingsCodec.decodeMap(prefs[Keys.MODEL_ADVANCED_SETTINGS_JSON]).toMutableMap()
+            current[modelKey] = settings
+            prefs[Keys.MODEL_ADVANCED_SETTINGS_JSON] = ModelAdvancedSettingsCodec.encodeMap(current)
+        }
+    }
+
+    suspend fun copyModelAdvancedSettings(fromKey: String, toKey: String) {
+        if (fromKey == toKey) return
+        context.dataStore.edit { prefs ->
+            val current = ModelAdvancedSettingsCodec.decodeMap(prefs[Keys.MODEL_ADVANCED_SETTINGS_JSON]).toMutableMap()
+            val source = current[fromKey] ?: return@edit
+            current[toKey] = source
+            prefs[Keys.MODEL_ADVANCED_SETTINGS_JSON] = ModelAdvancedSettingsCodec.encodeMap(current)
         }
     }
 }

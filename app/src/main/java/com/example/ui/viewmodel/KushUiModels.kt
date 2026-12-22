@@ -127,7 +127,8 @@ fun buildInferenceStream(
             pastPromptLimit = prefs.memoryTurnLimit,
             imageUris = imageUris,
             kvCacheFile = kvFile,
-            threadOverride = threadOverride
+            threadOverride = threadOverride,
+            advancedSettings = prefs.modelAdvancedSettings[localModel.id]
         )
     }
 }

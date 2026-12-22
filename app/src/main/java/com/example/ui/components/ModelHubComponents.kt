@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -15,8 +16,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
@@ -24,12 +27,21 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.UnfoldLess
+import androidx.compose.material.icons.filled.UnfoldMore
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.HideImage
+import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -52,13 +64,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Speed
 import com.example.R
 import com.example.data.download.CuratedGgufModel
+import com.example.data.download.ProjectionModelOption
 import com.example.data.local.DownloadStatus
 import com.example.data.local.LocalModelEntity
+import com.example.data.preferences.ModelAdvancedSettings
 import com.example.data.preferences.UserPreferences
 import com.example.data.telemetry.CompatibilityEstimate
 import com.example.data.telemetry.CompatibilityLevel
@@ -120,69 +131,66 @@ fun InstalledModelCard(
 ) {
     val hasVision = !model.mmprojUriOrPath.isNullOrBlank()
     Card(
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(
-            containerColor = if (isLoaded || isSelected) MaterialTheme.colorScheme.surfaceContainerHigh
-            else MaterialTheme.colorScheme.surfaceContainerLow
+            containerColor = if (isLoaded || isSelected) MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f)
+            else MaterialTheme.colorScheme.background
         ),
         modifier = Modifier
             .fillMaxWidth()
             .border(
-                width = if (isLoaded) 1.5.dp else 1.dp,
-                color = if (isLoaded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-                shape = RoundedCornerShape(18.dp)
+                width = if (isLoaded) 1.25.dp else 1.dp,
+                color = if (isLoaded) MaterialTheme.colorScheme.primary.copy(alpha = 0.65f) else MaterialTheme.colorScheme.outlineVariant,
+                shape = RoundedCornerShape(20.dp)
             )
     ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.Top
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = model.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = model.tag,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (hasVision) {
-                        Surface(shape = RoundedCornerShape(50), color = MaterialTheme.colorScheme.secondaryContainer) {
-                            Text(
-                                text = "VISION",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.secondary,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
-                        }
+                Icon(
+                    imageVector = if (hasVision) Icons.Outlined.Visibility else Icons.Outlined.ChatBubbleOutline,
+                    contentDescription = if (hasVision) "Vision model" else "Text model",
+                    tint = if (hasVision) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = model.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (model.sizeBytes > 0) {
+                        Icon(
+                            imageVector = Icons.Outlined.Memory,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = formatBytes(model.sizeBytes),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                     if (isLoaded) {
-                        Surface(shape = RoundedCornerShape(50), color = MaterialTheme.colorScheme.primaryContainer) {
-                            Text(
-                                text = "IN RAM",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
-                        }
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary)
+                        )
                     }
                 }
-            }
-
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                MetadataTag(model.quantization)
-                if (model.architecture != "unknown") MetadataTag(model.architecture)
-                if (model.sizeBytes > 0) MetadataTag(formatBytes(model.sizeBytes))
-                MetadataTag("ctx ${model.contextLength}")
             }
 
             if (compatibility.level != CompatibilityLevel.GOOD) {
@@ -253,44 +261,79 @@ fun InstalledModelCard(
 @Composable
 fun CuratedModelCard(
     model: CuratedGgufModel,
+    settings: ModelAdvancedSettings,
     isInstalled: Boolean,
+    isExpanded: Boolean,
     queueStatus: DownloadStatus?,
     hasActiveQueue: Boolean,
     compatibility: CompatibilityEstimate,
+    projectionQueueStatus: (ProjectionModelOption) -> DownloadStatus?,
     onPull: () -> Unit,
     onPause: () -> Unit,
-    onResume: () -> Unit
+    onResume: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onRequestRemove: () -> Unit,
+    onToggleExpand: () -> Unit,
+    onToggleVision: (Boolean) -> Unit,
+    onProjectionAction: (ProjectionModelOption) -> Unit,
+    onOpenHuggingFace: () -> Unit
 ) {
+    val effectiveName = settings.displayName.ifBlank { model.name }
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.background,
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(20.dp))
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                    contentAlignment = Alignment.Center
+                Icon(
+                    imageVector = if (model.supportsVision) Icons.Outlined.Visibility else Icons.Outlined.ChatBubbleOutline,
+                    contentDescription = if (model.supportsVision) "Vision model" else "Text model",
+                    tint = if (model.supportsVision) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = effectiveName,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    Icon(Icons.Default.Memory, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                }
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(model.name, style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        text = "${model.parameterLabel} • ${model.quantization} • ${model.sizeEstimate}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
+                    Icon(
+                        imageVector = Icons.Outlined.Memory,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(14.dp)
                     )
-                    Text(model.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        text = model.sizeEstimate.removePrefix("~"),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
+            }
+
+            if (!isInstalled && compatibility.level != CompatibilityLevel.GOOD) {
+                CompatibilityBadge(compatibility)
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
                 val actionClick = when {
                     isInstalled -> onPull
                     queueStatus == DownloadStatus.DOWNLOADING || queueStatus == DownloadStatus.QUEUED -> onPause
@@ -298,13 +341,13 @@ fun CuratedModelCard(
                     else -> onPull
                 }
                 val actionLabel = when {
-                    isInstalled -> "Pulled"
+                    isInstalled -> "Downloaded"
                     queueStatus == DownloadStatus.DOWNLOADING -> "Pause"
                     queueStatus == DownloadStatus.QUEUED -> "Queued"
                     queueStatus == DownloadStatus.PAUSED -> "Resume"
                     queueStatus == DownloadStatus.FAILED -> "Retry"
                     hasActiveQueue -> "Queue"
-                    else -> "Pull"
+                    else -> "Download"
                 }
                 val actionIcon = when {
                     isInstalled -> null
@@ -316,17 +359,69 @@ fun CuratedModelCard(
                 FilledTonalButton(
                     onClick = actionClick,
                     enabled = !isInstalled,
-                    modifier = Modifier.testTag("curated_action_${model.id}")
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                        contentColor = MaterialTheme.colorScheme.primary
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("curated_action_${model.id}")
                 ) {
                     if (actionIcon != null) {
-                        Icon(actionIcon, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
+                        Icon(actionIcon, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
                     }
                     Text(actionLabel, maxLines = 1, softWrap = false)
                 }
+
+                Spacer(modifier = Modifier.width(4.dp))
+
+                IconButton(
+                    onClick = onOpenSettings,
+                    modifier = Modifier.testTag("curated_settings_${model.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Settings,
+                        contentDescription = "Model settings",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                IconButton(
+                    onClick = onRequestRemove,
+                    modifier = Modifier.testTag("curated_remove_${model.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Remove model from list",
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                IconButton(
+                    onClick = onToggleExpand,
+                    modifier = Modifier.testTag("curated_more_${model.id}")
+                ) {
+                    Icon(
+                        imageVector = if (isExpanded) Icons.Default.UnfoldLess else Icons.Default.UnfoldMore,
+                        contentDescription = if (isExpanded) "Collapse model details" else "Expand model details",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
-            if (!isInstalled && compatibility.level != CompatibilityLevel.GOOD) {
-                CompatibilityBadge(compatibility)
+
+            AnimatedVisibility(visible = isExpanded) {
+                CuratedModelDetailsPanel(
+                    model = model,
+                    settings = settings,
+                    projectionQueueStatus = projectionQueueStatus,
+                    onToggleVision = onToggleVision,
+                    onProjectionAction = onProjectionAction,
+                    onOpenHuggingFace = onOpenHuggingFace
+                )
             }
         }
     }

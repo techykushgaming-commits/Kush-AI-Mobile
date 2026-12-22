@@ -6,6 +6,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import com.example.data.download.CuratedGgufModel
 import com.example.data.download.ModelDownloadManager
+import com.example.data.download.ProjectionModelOption
 import com.example.data.engine.BenchmarkResult
 import com.example.data.engine.EngineLoadState
 import com.example.data.engine.GenerationChunk
@@ -21,6 +22,7 @@ import com.example.data.local.LocalModelEntity
 import com.example.data.local.MessageRole
 import com.example.data.local.ModelDao
 import com.example.data.local.ModelSourceType
+import com.example.data.preferences.ModelAdvancedSettings
 import com.example.data.preferences.ThemeMode
 import com.example.data.preferences.UserPreferences
 import com.example.data.preferences.UserPreferencesRepository
@@ -218,8 +220,16 @@ class KushRepository(
         return target
     }
 
-    suspend fun enqueueCuratedDownload(curated: CuratedGgufModel): Result<String> =
-        downloadManager.enqueueCuratedDownload(curated)
+    suspend fun enqueueCuratedDownload(
+        curated: CuratedGgufModel,
+        settings: ModelAdvancedSettings? = null
+    ): Result<String> = downloadManager.enqueueCuratedDownload(curated, settings)
+
+    suspend fun enqueueProjectionDownload(
+        parentModelId: String,
+        parentModelName: String,
+        option: ProjectionModelOption
+    ): Result<String> = downloadManager.enqueueProjectionDownload(parentModelId, parentModelName, option)
 
     suspend fun enqueueCustomUrlDownload(url: String): Result<String> =
         downloadManager.enqueueCustomUrlDownload(url)
@@ -280,7 +290,8 @@ class KushRepository(
         pastPromptLimit: Int,
         imageUris: List<Uri> = emptyList(),
         kvCacheFile: File? = null,
-        threadOverride: Int? = null
+        threadOverride: Int? = null,
+        advancedSettings: ModelAdvancedSettings? = null
     ): Flow<GenerationChunk> = localEngine.generateStream(
         model = model,
         systemPrompt = systemPrompt,
@@ -288,7 +299,8 @@ class KushRepository(
         pastPromptLimit = pastPromptLimit,
         imageUris = imageUris,
         kvCacheFile = kvCacheFile,
-        threadOverride = threadOverride
+        threadOverride = threadOverride,
+        advancedSettings = advancedSettings
     )
 
     fun kvCacheFileFor(sessionId: String, modelId: String): File {
@@ -446,6 +458,10 @@ class KushRepository(
     suspend fun setKvCachePersistence(enabled: Boolean) = prefsRepo.setKvCachePersistence(enabled)
     suspend fun setLowPowerMode(enabled: Boolean) = prefsRepo.setLowPowerMode(enabled)
     suspend fun setAutoThrottleThermal(enabled: Boolean) = prefsRepo.setAutoThrottleThermal(enabled)
+    suspend fun hideCuratedModel(modelId: String) = prefsRepo.hideCuratedModel(modelId)
+    suspend fun restoreHiddenCuratedModels() = prefsRepo.restoreHiddenCuratedModels()
+    suspend fun saveModelAdvancedSettings(modelKey: String, settings: ModelAdvancedSettings) =
+        prefsRepo.saveModelAdvancedSettings(modelKey, settings)
 
     private fun queryUriNameAndSize(uri: Uri): Pair<String, Long> {
         var name = "local-model.gguf"

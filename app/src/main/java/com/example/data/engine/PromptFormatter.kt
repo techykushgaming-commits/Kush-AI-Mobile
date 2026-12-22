@@ -115,13 +115,17 @@ object PromptFormatter {
         templateType: ChatTemplateType,
         architecture: String,
         systemPrompt: String,
-        history: List<ChatMessageEntity>
+        history: List<ChatMessageEntity>,
+        addGenerationPrompt: Boolean = true,
+        addBos: Boolean = false,
+        addEos: Boolean = false
     ): String {
         val resolved = resolveTemplate(templateType, architecture)
         val sb = StringBuilder()
 
         when (resolved) {
             ChatTemplateType.CHATML -> {
+                if (addBos) sb.append("<|endoftext|>")
                 if (systemPrompt.isNotBlank()) {
                     sb.append("<|im_start|>system\n").append(systemPrompt.trim()).append("<|im_end|>\n")
                 }
@@ -130,7 +134,8 @@ object PromptFormatter {
                     sb.append("<|im_start|>").append(role).append("\n")
                         .append(msg.content).append("<|im_end|>\n")
                 }
-                sb.append("<|im_start|>assistant\n")
+                if (addGenerationPrompt) sb.append("<|im_start|>assistant\n")
+                if (addEos && !addGenerationPrompt) sb.append("<|im_end|>")
             }
 
             ChatTemplateType.LLAMA3 -> {
@@ -144,10 +149,12 @@ object PromptFormatter {
                     sb.append("<|start_header_id|>").append(role).append("<|end_header_id|>\n\n")
                         .append(msg.content).append("<|eot_id|>")
                 }
-                sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
+                if (addGenerationPrompt) sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
+                if (addEos && !addGenerationPrompt) sb.append("<|end_of_text|>")
             }
 
             ChatTemplateType.GEMMA -> {
+                if (addBos) sb.append("<bos>")
                 val sysPrefix = if (systemPrompt.isNotBlank()) "${systemPrompt.trim()}\n\n" else ""
                 history.forEachIndexed { idx, msg ->
                     val role = if (msg.role == MessageRole.USER.name) "user" else "model"
@@ -157,10 +164,12 @@ object PromptFormatter {
                     }
                     sb.append(msg.content).append("<end_of_turn>\n")
                 }
-                sb.append("<start_of_turn>model\n")
+                if (addGenerationPrompt) sb.append("<start_of_turn>model\n")
+                if (addEos && !addGenerationPrompt) sb.append("<eos>")
             }
 
             ChatTemplateType.PHI3 -> {
+                if (addBos) sb.append("<s>")
                 if (systemPrompt.isNotBlank()) {
                     sb.append("<|system|>\n").append(systemPrompt.trim()).append("<|end|>\n")
                 }
@@ -169,10 +178,12 @@ object PromptFormatter {
                     sb.append("<|").append(role).append("|>\n")
                         .append(msg.content).append("<|end|>\n")
                 }
-                sb.append("<|assistant|>\n")
+                if (addGenerationPrompt) sb.append("<|assistant|>\n")
+                if (addEos && !addGenerationPrompt) sb.append("<|endoftext|>")
             }
 
             ChatTemplateType.ALPACA -> {
+                if (addBos) sb.append("<s>")
                 if (systemPrompt.isNotBlank()) {
                     sb.append(systemPrompt.trim()).append("\n\n")
                 }
@@ -183,10 +194,12 @@ object PromptFormatter {
                         sb.append("### Response:\n").append(msg.content).append("\n\n")
                     }
                 }
-                sb.append("### Response:\n")
+                if (addGenerationPrompt) sb.append("### Response:\n")
+                if (addEos && !addGenerationPrompt) sb.append("</s>")
             }
 
             ChatTemplateType.AUTO, ChatTemplateType.RAW -> {
+                if (addBos) sb.append("<s>")
                 if (systemPrompt.isNotBlank()) {
                     sb.append(systemPrompt.trim()).append("\n\n")
                 }
@@ -194,7 +207,8 @@ object PromptFormatter {
                     val prefix = if (msg.role == MessageRole.USER.name) "User: " else "Assistant: "
                     sb.append(prefix).append(msg.content).append("\n")
                 }
-                sb.append("Assistant: ")
+                if (addGenerationPrompt) sb.append("Assistant: ")
+                if (addEos && !addGenerationPrompt) sb.append("</s>")
             }
         }
         return sb.toString()
